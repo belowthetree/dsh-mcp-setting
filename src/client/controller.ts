@@ -10,12 +10,15 @@ import type { SnapshotStore } from '@deepseek-ai/dsh-client-store'
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import { API_PREFIX, SERVERS_ROUTE } from '../types.ts'
 import type {
-  McpApiResponse,
+  McpProjectTrustRequest,
+  McpProjectView,
   McpRestartResponse,
-  McpServersResponse,
+  McpScopeRequest,
   McpServerDraft,
+  McpServerMode,
   McpServerView,
 } from '../types.ts'
+import { callApi, messageOf } from './api.ts'
 
 /** Snapshot state mirrored from the Host's server list. */
 export interface McpSettingsState {
@@ -23,50 +26,16 @@ export interface McpSettingsState {
   status: 'idle' | 'loading' | 'ready' | 'error'
   /** Absolute path of the home patch new servers are added to. */
   homeFile: string | null
+  /** Absolute path of the workspace-rule file the page edits. */
+  workspaceFile: string | null
+  /** Whether `.dsh/mcp.json` detection is enabled by the running plugin config. */
+  projectsEnabled: boolean
+  /** Discovered workspace configuration files, in Host order. */
+  projects: McpProjectView[]
   /** Every managed server row, in file order. */
   servers: McpServerView[]
   /** Human failure text of the latest load or mutation; null while healthy. */
   error: string | null
-}
-
-/** Human text for a rejected wire call or transport failure. */
-function messageOf(error: unknown): string {
-  return error instanceof Error ? error.message : String(error)
-}
-
-/**
- * Call one API endpoint and unwrap the envelope. A non-ok envelope or a
- * transport failure throws with the Host's (or a synthesized) message.
- * @param path - absolute API path.
- * @param init - fetch options (method, body).
- * @returns the ok-branch payload of the expected response shape.
- */
-async function callApi<T extends McpApiResponse = McpServersResponse>(
-  path: string,
-  init?: RequestInit,
-): Promise<Extract<T, { ok: true }>> {
-  let response: Response
-  try {
-    response = await fetch(path, {
-      cache: 'no-store',
-      headers: { accept: 'application/json' },
-      ...init,
-    })
-  } catch (error) {
-    throw new Error(`无法连接 MCP 配置服务：${messageOf(error)}`)
-  }
-  let body: unknown
-  try {
-    body = await response.json()
-  } catch {
-    throw new Error(`MCP 配置服务返回了无法解析的响应（HTTP ${response.status}）`)
-  }
-  if (typeof body !== 'object' || body === null || typeof (body as McpApiResponse)['ok'] !== 'boolean') {
-    throw new Error(`MCP 配置服务返回了无法识别的响应（HTTP ${response.status}）`)
-  }
-  const envelope = body as McpApiResponse
-  if (!envelope.ok) throw new Error(envelope.message)
-  return envelope as Extract<T, { ok: true }>
 }
 
 /**
@@ -77,7 +46,13 @@ async function callApi<T extends McpApiResponse = McpServersResponse>(
 export class McpSettingsController {
   /** uSES-safe state source the section renders through its hooks compartment. */
   readonly store: SnapshotStore<McpSettingsState> = createSnapshotStore<McpSettingsState>({
-    status: 'idle', homeFile: null, servers: [], error: null,
+    status: 'idle',
+    homeFile: null,
+    workspaceFile: null,
+    projectsEnabled: false,
+    projects: [],
+    servers: [],
+    error: null,
   })
 
   private generation = 0
@@ -100,6 +75,9 @@ export class McpSettingsController {
       this.store.update((state) => {
         state.status = 'ready'
         state.homeFile = response.homeFile
+        state.workspaceFile = response.workspaceFile
+        state.projectsEnabled = response.projectsEnabled
+        state.projects = response.projects
         state.servers = response.servers
         state.error = null
       })
@@ -165,7 +143,8 @@ export class McpSettingsController {
   /**
    * Enable or disable one server by writing the row's loader `disabled`
    * flag. The harness's config watcher hot-applies the change; a missing
-   * watcher defers it to the next restart.
+   * watcher defers it to the next restart. Legacy toggle: the page drives
+   * participation through {@link setScope} instead.
    * @param id - loader row id of the server to toggle.
    * @param disabled - whether the server should be disabled.
    * @returns null on success; the Host's failure text otherwise.
@@ -176,6 +155,37 @@ export class McpSettingsController {
       method: 'PUT',
       body: JSON.stringify({ disabled }),
     })
+  }
+
+  /**
+   * Set one server's participation mode, replacing its stored workspace rule.
+   * The Host refuses a `workspace` mode without at least one pattern.
+   * @param id - loader row id of the server to scope.
+   * @param mode - `global`, `workspace`, or `disabled`.
+   * @param patterns - workspace path patterns; required for `workspace` mode,
+   * ignored otherwise.
+   * @returns null on success; the Host's failure text otherwise.
+   */
+  setScope(id: string, mode: McpServerMode, patterns?: string[]): Promise<string | null> {
+    const body: McpScopeRequest = patterns === undefined ? { mode } : { mode, patterns }
+    return this.mutate({
+      path: `${SERVERS_ROUTE}/${encodeURIComponent(id)}/scope`,
+      method: 'PUT',
+      body: JSON.stringify(body),
+    })
+  }
+
+  /**
+   * Trust or untrust one workspace directory. A workspace's `.dsh/mcp.json`
+   * arrives with the repository and names programs to execute, so the Host
+   * mounts its entries into that directory's sessions only while trusted.
+   * @param dir - absolute directory holding the `.dsh/mcp.json`.
+   * @param trusted - next trust state.
+   * @returns null on success; the Host's failure text otherwise.
+   */
+  setProjectTrust(dir: string, trusted: boolean): Promise<string | null> {
+    const body: McpProjectTrustRequest = { dir, trusted }
+    return this.mutate({ path: `${API_PREFIX}/projects`, method: 'PUT', body: JSON.stringify(body) })
   }
 
   /**

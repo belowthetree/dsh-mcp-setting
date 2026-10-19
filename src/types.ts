@@ -17,6 +17,116 @@ export type McpTransport = 'stdio' | 'streamable-http'
 export type McpServerScope = 'home' | `profile:${string}`
 
 /**
+ * How one server participates in the composition:
+ *
+ * - `global`: the row is enabled in its patch file and the harness loads it
+ *   once for every session of the running profile.
+ * - `workspace`: the row carries a workspace rule. The plugin keeps the row
+ *   `disabled` in the patch file so the harness never loads it globally, and
+ *   mounts `@deepseek-ai/dsh-mcp-client` into each new session whose working
+ *   directory matches one of the rule's patterns. Sessions created before the
+ *   rule was written are unaffected (reload the app to re-evaluate them).
+ * - `disabled`: the row is disabled and no rule applies.
+ */
+export type McpServerMode = 'global' | 'workspace' | 'disabled'
+
+/** One server's workspace rule, stored in the plugin's rules file. */
+export interface McpWorkspaceRule {
+  /**
+   * Path patterns matched against a session's working directory, normalized to
+   * forward slashes. `*` matches within one path segment, `**` spans segments,
+   * `?` matches one character; a pattern that ends at a directory also covers
+   * everything below it. Matching is case-insensitive on Windows.
+   */
+  patterns: string[]
+}
+
+/** Body of `PUT /dsh-mcp-setting/api/servers/:id/scope`. */
+export interface McpScopeRequest {
+  mode: McpServerMode
+  /** Required and non-empty when `mode` is `workspace`; ignored otherwise. */
+  patterns?: string[]
+}
+
+/** One server declared by a workspace `.dsh/mcp.json`. */
+export interface McpProjectEntryView {
+  /** The declaration's key; also the server's tool namespace. */
+  serverName: string
+  /** Transport derived from the declaration. */
+  transport: McpTransport
+  /** Command line (stdio) or URL (http) — what the user reviews before trusting. */
+  summary: string
+  /** Absolute working directory of a stdio entry, when the declaration sets one. */
+  cwd: string | null
+}
+
+/**
+ * One discovered workspace configuration file. A workspace's `.dsh/mcp.json`
+ * is only read, never mounted, until the user trusts that directory: it
+ * arrives with a clone and its entries name programs to execute.
+ */
+export interface McpProjectView {
+  /** Directory holding `.dsh/mcp.json` (real path when it resolves). */
+  dir: string
+  /** Absolute path of the configuration file. */
+  file: string
+  /** Whether the workspace's declarations may mount into its sessions. */
+  trusted: boolean
+  /** Declared servers; empty when the file cannot be read or parsed. */
+  entries: McpProjectEntryView[]
+  /** Parse or validation failure text, or null when the file is usable. */
+  error: string | null
+  /** Epoch ms of the newest session created in this workspace; null when unknown. */
+  lastSeen: number | null
+}
+
+/** Body of `PUT /dsh-mcp-setting/api/projects`. */
+export interface McpProjectTrustRequest {
+  /** Absolute directory holding the `.dsh/mcp.json` to trust or untrust. */
+  dir: string
+  /** Next trust state. */
+  trusted: boolean
+}
+
+/** Where one server visible to a Session comes from. */
+export type McpSessionServerSource =
+  /** An enabled row that the harness loads once per process. */
+  | 'global'
+  /** A row mounted into this Session because a workspace rule matched. */
+  | 'workspace'
+  /** A `.dsh/mcp.json` entry of this Session's trusted workspace. */
+  | 'project'
+
+/** One MCP server visible to a Session, as the composer dock lists it. */
+export interface McpSessionServerView {
+  /** Server name; also the tool namespace (`mcp__<serverName>__*`). */
+  serverName: string
+  /** Which mechanism put the server in this Session. */
+  source: McpSessionServerSource
+  /** Stored transport, or null when the declaration is not readable here. */
+  transport: McpTransport | null
+  /** Command line (stdio) or URL (http) summary. */
+  summary: string
+  /** Tools registered under this Session's `mcp__<serverName>__` namespace. */
+  toolCount: number
+  /** Whether this Session owns a scoped mount (workspace rule or project file). */
+  mounted: boolean
+}
+
+/** GET /dsh-mcp-setting/api/sessions/:id/mcp success payload. */
+export interface McpSessionResponse {
+  ok: true
+  /** Session the inventory was computed for. */
+  sessionId: string
+  /** The Session's effective working directory, or null when no live agent owns it. */
+  cwd: string | null
+  /** Whether `.dsh/mcp.json` detection is on; a trusted workspace may add servers. */
+  projectsEnabled: boolean
+  /** Servers visible to the Session, globals first, then workspace, then project. */
+  servers: McpSessionServerView[]
+}
+
+/**
  * Live connection state of one MCP server row, inferred by the Host from the
  * loader entry (fiber) and the tool registry. Exactness limits: a row in a
  * non-active profile never mounts (`unloaded`), and a dropped connection keeps
@@ -26,6 +136,8 @@ export type McpServerScope = 'home' | `profile:${string}`
 export type McpServerState =
   /** Row disabled in the patch file (toggle off). */
   | 'disabled'
+  /** Workspace-scoped row: the plugin mounts it per matching session. */
+  | 'workspace'
   /** No live loader entry yet (just added, config hot-reload pending). */
   | 'loading'
   /** Loader entry exists but its fiber failed to activate. */
@@ -58,6 +170,15 @@ export interface McpServerView {
   disabled: boolean
   /** Live connection status inferred by the Host. */
   status: McpServerStatus
+  /** Participation mode derived from the row flag and its workspace rule. */
+  mode: McpServerMode
+  /** Stored workspace patterns; empty unless `mode` is `workspace`. */
+  workspacePatterns: string[]
+  /**
+   * Live sessions currently mounting this workspace-scoped server. Always 0
+   * outside `workspace` mode; a session counts from its creation until disposal.
+   */
+  workspaceSessions: number
   /** Raw stored row config (JSON-safe; unknown keys preserved on update). */
   config: Record<string, unknown>
   /** Patch file this row lives in. */
@@ -87,6 +208,12 @@ export interface McpServersResponse {
   ok: true
   /** Absolute path of the home patch new servers are added to. */
   homeFile: string
+  /** Absolute path of the workspace-rule file the page edits. */
+  workspaceFile: string
+  /** Whether `.dsh/mcp.json` detection is enabled by plugin config. */
+  projectsEnabled: boolean
+  /** Workspaces whose `.dsh/mcp.json` the plugin has discovered. */
+  projects: McpProjectView[]
   /** Every MCP server row across the home patch and all profile patches. */
   servers: McpServerView[]
 }
@@ -106,4 +233,4 @@ export interface McpErrorResponse {
 }
 
 /** Union of every API response body. */
-export type McpApiResponse = McpServersResponse | McpRestartResponse | McpErrorResponse
+export type McpApiResponse = McpServersResponse | McpSessionResponse | McpRestartResponse | McpErrorResponse

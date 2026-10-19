@@ -44,7 +44,8 @@
   opacity: 0.7;
 }
 
-.filePath {
+.filePath,
+.projectDir {
   font-family: ui-monospace, monospace;
   font-size: 12px;
   word-break: break-all;
@@ -221,57 +222,13 @@
   flex-wrap: wrap;
 }
 
-/* Switch: a visually hidden checkbox driving a track + thumb pair. */
-.switchWrap {
-  display: inline-flex;
-  align-items: center;
-  cursor: pointer;
-}
-
-.switchInput {
-  position: absolute;
-  opacity: 0;
-  width: 0;
-  height: 0;
-}
-
-.switchTrack {
-  position: relative;
-  width: 34px;
-  height: 18px;
-  border-radius: 999px;
-  background: var(--dsw-border, rgba(128, 128, 128, 0.35));
-  transition: background 0.15s;
+/* Scope control: the row's tri-state select, sized for a list row rather
+   than a form field. */
+.scopeSelect {
   flex: none;
-}
-
-.switchThumb {
-  position: absolute;
-  top: 2px;
-  left: 2px;
-  width: 14px;
-  height: 14px;
-  border-radius: 50%;
-  background: #fff;
-  transition: transform 0.15s;
-}
-
-.switchInput:checked + .switchTrack {
-  background: var(--dsw-accent, #4f8cff);
-}
-
-.switchInput:checked + .switchTrack .switchThumb {
-  transform: translateX(16px);
-}
-
-.switchInput:disabled + .switchTrack {
-  opacity: 0.5;
-  cursor: default;
-}
-
-.switchInput:focus-visible + .switchTrack {
-  outline: 2px solid var(--dsw-accent, #4f8cff);
-  outline-offset: 2px;
+  width: auto;
+  padding: 3px 6px;
+  font-size: 12px;
 }
 
 .rowName {
@@ -296,6 +253,9 @@
 .badgeHome,
 .badgeProfile,
 .badgeDisabled,
+.badgeWorkspace,
+.badgeTrusted,
+.badgeUntrusted,
 .statusBadge {
   font-size: 11px;
   padding: 2px 8px;
@@ -310,9 +270,22 @@
   background: rgba(229, 72, 77, 0.12);
 }
 
-.badgeDisabled {
+.badgeDisabled,
+.badgeUntrusted {
   background: var(--dsw-border, rgba(128, 128, 128, 0.2));
   opacity: 0.9;
+}
+
+.badgeTrusted {
+  background: rgba(48, 164, 108, 0.16);
+  color: var(--dsw-ok, #30a46c);
+}
+
+/* Stronger accent tint than the home-scope badge so the two pills stay
+   distinguishable when a workspace row lives in the home patch. */
+.badgeWorkspace {
+  background: rgba(79, 140, 255, 0.3);
+  white-space: nowrap;
 }
 
 /* Connection-status badges: colored dot + label, tinted by state. */
@@ -333,6 +306,11 @@
 .statusConnected {
   background: rgba(48, 164, 108, 0.14);
   color: var(--dsw-ok, #30a46c);
+}
+
+.statusWorkspace {
+  background: rgba(79, 140, 255, 0.15);
+  color: var(--dsw-accent, #4f8cff);
 }
 
 .statusDisconnected,
@@ -364,6 +342,79 @@
   display: flex;
   gap: 4px;
   align-items: center;
+}
+
+/* Inline workspace-rule editor, expanded under its row. */
+.workspaceEditor {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 4px;
+  padding-top: 8px;
+  border-top: 1px solid var(--dsw-border, rgba(128, 128, 128, 0.25));
+}
+
+.workspaceActions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+/* Discovered workspace .dsh/mcp.json files. Detection off is a configuration
+   note rather than an empty state, so it gets a bordered surface. */
+.projectHint {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.6;
+  padding: 8px 10px;
+  border: 1px dashed var(--dsw-border, rgba(128, 128, 128, 0.25));
+  border-radius: 8px;
+  opacity: 0.8;
+}
+
+.projectSeen {
+  font-size: 11px;
+  opacity: 0.7;
+}
+
+/* Expanded entry detail of one workspace row. */
+.projectDetail {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 4px;
+  padding-top: 8px;
+  border-top: 1px solid var(--dsw-border, rgba(128, 128, 128, 0.25));
+}
+
+.projectEntries {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.projectEntry {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 12px;
+}
+
+.projectEntryName {
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.projectEntryCwd {
+  font-family: ui-monospace, monospace;
+  font-size: 11px;
+  opacity: 0.6;
+  word-break: break-all;
 }
 
 .messageOk {

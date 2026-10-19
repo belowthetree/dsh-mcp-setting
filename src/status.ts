@@ -57,6 +57,9 @@ export function inferServerStatus(
   entry: LoaderEntryProbe | undefined,
   toolNames: Iterable<string>,
 ): McpServerStatus {
+  // A workspace-scoped row is disabled in its patch file by design: the plugin
+  // mounts it per matching Session, so no loader fact describes it.
+  if (row.workspacePatterns.length > 0) return { state: 'workspace', toolCount: 0 }
   // The patch file's disabled flag is authoritative for the toggle; a disabled
   // row has no fiber by definition.
   if (row.disabled) return { state: 'disabled', toolCount: 0 }
@@ -77,5 +80,5 @@ export function inferServerStatus(
 
 /** Every state the UI can render, for copy and style mapping. */
 export const SERVER_STATES: readonly McpServerState[] = [
-  'disabled', 'loading', 'failed', 'unloaded', 'connected', 'disconnected',
+  'disabled', 'workspace', 'loading', 'failed', 'unloaded', 'connected', 'disconnected',
 ]

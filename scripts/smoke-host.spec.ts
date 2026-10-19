@@ -7,7 +7,7 @@
  * depends on: `ctx.webServer.register({ kind: 'prefix', ... })`, `ctx.effect`,
  * `ctx.logger`, `resolveDshHome`, and the YAML files on disk.
  */
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
@@ -26,7 +26,13 @@ interface Reply {
 }
 
 /** Captured route state; assigned by the stubbed web server service. */
-const state: { route?: CapturedRoute; disposals: number } = { disposals: 0 }
+const state: {
+  route?: CapturedRoute
+  disposals: number
+  listeners: Map<string, Array<(...args: never[]) => unknown>>
+  /** Optional services the Host probes structurally (`ctx.get`). */
+  services: Record<string, unknown>
+} = { disposals: 0, listeners: new Map(), services: {} }
 
 let home: string
 
@@ -111,10 +117,28 @@ beforeAll(async () => {
     '',
   ].join('\n'), 'utf8')
 
+  // One workspace with a usable `.dsh/mcp.json` and one with a broken file.
+  await mkdir(join(home, 'project', '.dsh'), { recursive: true })
+  await writeFile(join(home, 'project', '.dsh', 'mcp.json'), JSON.stringify({
+    mcpServers: {
+      'ue-assets': { command: 'node', args: ['tools/server.js'], cwd: 'tools' },
+      'ue-remote': { type: 'http', url: 'http://127.0.0.1:8/mcp' },
+      broken: { type: 'sse', url: 'http://127.0.0.1:8/sse' },
+    },
+  }, null, 2), 'utf8')
+  await mkdir(join(home, 'broken', '.dsh'), { recursive: true })
+  await writeFile(join(home, 'broken', '.dsh', 'mcp.json'), '{ not json', 'utf8')
+
   const { apply } = await import('../src/index.ts')
   const ctx = {
     logger: { warn: () => {} },
-    get: () => undefined,
+    get: (key: string) => state.services[key],
+    on(name: string, listener: (...args: never[]) => unknown) {
+      const list = state.listeners.get(name) ?? []
+      list.push(listener)
+      state.listeners.set(name, list)
+      return () => {}
+    },
     effect(fn: () => unknown) {
       const dispose = fn()
       return () => {
@@ -225,5 +249,226 @@ describe('host route layer on DSH 0.2.0-rc.2', () => {
     ;(req as { headers: Record<string, string> }).headers['host'] = 'example.com'
     await route.handler(req, res)
     expect((await reply).status).toBe(403)
+  })
+
+  it('attaches the workspace runtime to the Agent lifecycle', () => {
+    expect([...state.listeners.keys()].sort()).toEqual(['agent/created', 'agent/disposed'])
+  })
+
+  it('scopes a server to workspaces without leaving it enabled in the patch file', async () => {
+    const reply = await api('PUT', '/dsh-mcp-setting/api/servers/mcp-existing/scope', {
+      mode: 'workspace',
+      patterns: ['E:\\Project\\ue\\', 'D:/Other', 'E:/Project/ue'],
+    })
+    expect(reply.status).toBe(200)
+    expect(reply.body['workspaceFile']).toBe(join(home, 'dsh-mcp-setting.workspaces.json'))
+    const row = servers(reply).find(entry => entry['id'] === 'mcp-existing')
+    expect(row?.['mode']).toBe('workspace')
+    expect(row?.['workspacePatterns']).toEqual(['E:/Project/ue', 'D:/Other'])
+    expect(row?.['status']).toEqual({ state: 'workspace', toolCount: 0 })
+    expect(row?.['workspaceSessions']).toBe(0)
+    // The row can no longer load process-wide, and the rule is stored beside it.
+    expect(await readFile(join(home, 'cordis.patch.yml'), 'utf8')).toContain('disabled: true')
+    const rules = JSON.parse(await readFile(join(home, 'dsh-mcp-setting.workspaces.json'), 'utf8')) as unknown
+    expect(rules).toEqual({
+      version: 2,
+      servers: { 'mcp-existing': { patterns: ['E:/Project/ue', 'D:/Other'] } },
+      projects: {},
+    })
+  })
+
+  it('rejects a workspace scope without patterns and an unknown mode', async () => {
+    const empty = await api('PUT', '/dsh-mcp-setting/api/servers/mcp-existing/scope', { mode: 'workspace', patterns: [] })
+    expect(empty.status).toBe(400)
+    expect(empty.body['code']).toBe('INVALID_CONFIG')
+    const missing = await api('PUT', '/dsh-mcp-setting/api/servers/mcp-existing/scope', { mode: 'workspace' })
+    expect(missing.status).toBe(400)
+    expect(missing.body['code']).toBe('INVALID_FIELD')
+    const unknown = await api('PUT', '/dsh-mcp-setting/api/servers/mcp-existing/scope', { mode: 'nope' })
+    expect(unknown.status).toBe(400)
+    expect(unknown.body['code']).toBe('INVALID_MODE')
+  })
+
+  it('returns a scoped server to global and clears its rule', async () => {
+    const reply = await api('PUT', '/dsh-mcp-setting/api/servers/mcp-existing/scope', { mode: 'global' })
+    expect(reply.status).toBe(200)
+    const row = servers(reply).find(entry => entry['id'] === 'mcp-existing')
+    expect(row?.['mode']).toBe('global')
+    expect(row?.['workspacePatterns']).toEqual([])
+    expect(await readFile(join(home, 'cordis.patch.yml'), 'utf8')).not.toContain('disabled: true')
+    const rules = JSON.parse(await readFile(join(home, 'dsh-mcp-setting.workspaces.json'), 'utf8')) as { servers: unknown }
+    expect(rules.servers).toEqual({})
+  })
+
+  it('maps the legacy disabled switch onto the scope model', async () => {
+    await api('PUT', '/dsh-mcp-setting/api/servers/mcp-existing/scope', { mode: 'workspace', patterns: ['E:/Project/**'] })
+    const off = await api('PUT', '/dsh-mcp-setting/api/servers/mcp-existing/disabled', { disabled: true })
+    expect(servers(off).find(entry => entry['id'] === 'mcp-existing')?.['mode']).toBe('disabled')
+    const cleared = JSON.parse(await readFile(join(home, 'dsh-mcp-setting.workspaces.json'), 'utf8')) as { servers: unknown }
+    expect(cleared.servers).toEqual({})
+    const on = await api('PUT', '/dsh-mcp-setting/api/servers/mcp-existing/disabled', { disabled: false })
+    expect(servers(on).find(entry => entry['id'] === 'mcp-existing')?.['mode']).toBe('global')
+  })
+
+  it('drops a deleted server rule', async () => {
+    await api('PUT', '/dsh-mcp-setting/api/servers/mcp-profile/scope', { mode: 'workspace', patterns: ['E:/Project/ue'] })
+    const reply = await api('DELETE', '/dsh-mcp-setting/api/servers/mcp-profile')
+    expect(reply.status).toBe(200)
+    const rules = JSON.parse(await readFile(join(home, 'dsh-mcp-setting.workspaces.json'), 'utf8')) as { servers: unknown }
+    expect(rules.servers).toEqual({})
+    // Restore the fixture row for the remaining cases.
+    await writeFile(join(home, 'profiles', 'web', 'cordis.patch.yml'), [
+      '- insert:',
+      "    - id: mcp-profile",
+      "      name: '@deepseek-ai/dsh-mcp-client'",
+      '      config:',
+      '        serverName: profileone',
+      '        transport: streamable-http',
+      '        url: http://127.0.0.1:9998/mcp',
+      '',
+    ].join('\n'), 'utf8')
+  })
+
+  it('keeps the list readable when the rules file is malformed and refuses to overwrite it', async () => {
+    const rulesFile = join(home, 'dsh-mcp-setting.workspaces.json')
+    await writeFile(rulesFile, '{ not json', 'utf8')
+    const listed = await api('GET', '/dsh-mcp-setting/api/servers')
+    expect(listed.status).toBe(200)
+    expect(servers(listed).every(row => row['mode'] === 'global')).toBe(true)
+    const refused = await api('PUT', '/dsh-mcp-setting/api/servers/mcp-existing/scope', { mode: 'global' })
+    expect(refused.status).toBe(409)
+    expect(refused.body['code']).toBe('INVALID_WORKSPACE_RULES')
+    expect(String(refused.body['message'])).toContain(rulesFile)
+    // The broken file stays untouched for the user to repair.
+    expect(await readFile(rulesFile, 'utf8')).toBe('{ not json')
+    // Later cases start from a store that does not exist yet.
+    await rm(rulesFile, { force: true })
+  })
+
+  /** Dispatch the serial `agent/created` event the plugin's runtime listens to. */
+  async function sessionCreated(cwd: string): Promise<void> {
+    const listener = state.listeners.get('agent/created')?.[0]
+    if (listener === undefined) throw new Error('plugin did not register the runtime listener')
+    await listener({ agent: { session: { header: { cwd } } }, source: 'startup' } as never)
+  }
+
+  it('discovers a workspace .dsh/mcp.json when a session runs there', async () => {
+    await sessionCreated(join(home, 'project'))
+
+    const reply = await api('GET', '/dsh-mcp-setting/api/servers')
+    expect(reply.body['projectsEnabled']).toBe(true)
+    const projects = reply.body['projects'] as Array<Record<string, unknown>>
+    expect(projects).toHaveLength(1)
+    const dir = (await realpath(join(home, 'project'))).replace(/\\/g, '/')
+    expect(projects[0]?.['dir']).toBe(dir)
+    expect(projects[0]?.['trusted']).toBe(false)
+    expect(String(projects[0]?.['error'])).toContain('不支持传输方式')
+    const entries = projects[0]?.['entries'] as Array<Record<string, unknown>>
+    expect(entries.map(entry => entry['serverName'])).toEqual(['ue-assets', 'ue-remote'])
+    expect(entries[0]?.['cwd']).toBe(`${dir}/tools`)
+    expect(entries[1]?.['transport']).toBe('streamable-http')
+    expect(typeof projects[0]?.['lastSeen']).toBe('number')
+  })
+
+  it('refuses to trust a relative directory', async () => {
+    const reply = await api('PUT', '/dsh-mcp-setting/api/projects', { dir: 'relative/path', trusted: true })
+    expect(reply.status).toBe(400)
+    expect(reply.body['code']).toBe('INVALID_DIR')
+    const wrongType = await api('PUT', '/dsh-mcp-setting/api/projects', { dir: home, trusted: 'yes' })
+    expect(wrongType.status).toBe(400)
+    expect(wrongType.body['code']).toBe('INVALID_FIELD')
+  })
+
+  it('trusts a workspace and persists the decision', async () => {
+    const dir = (await realpath(join(home, 'project'))).replace(/\\/g, '/')
+    const reply = await api('PUT', '/dsh-mcp-setting/api/projects', { dir, trusted: true })
+    expect(reply.status).toBe(200)
+    const projects = reply.body['projects'] as Array<Record<string, unknown>>
+    expect(projects[0]?.['trusted']).toBe(true)
+    const stored = JSON.parse(await readFile(join(home, 'dsh-mcp-setting.workspaces.json'), 'utf8')) as {
+      version: number
+      projects: Record<string, { trusted: boolean, lastSeen: number }>
+    }
+    expect(stored.version).toBe(2)
+    expect(stored.projects[dir]).toMatchObject({ trusted: true })
+  })
+
+  it('contains a trusted mount attempt in a context without scope support', async () => {
+    // The stub context cannot mint a cordis scope: the runtime must report the
+    // failure and let Session creation finish instead of rejecting it.
+    await expect(sessionCreated(join(home, 'project'))).resolves.toBeUndefined()
+  })
+
+  it('reports a workspace whose configuration cannot be parsed', async () => {
+    await sessionCreated(join(home, 'broken'))
+
+    const reply = await api('GET', '/dsh-mcp-setting/api/servers')
+    const projects = reply.body['projects'] as Array<Record<string, unknown>>
+    const broken = projects.find(project => String(project['dir']).endsWith('/broken'))
+    expect(String(broken?.['error'])).toContain('不是合法 JSON')
+    expect(broken?.['entries']).toEqual([])
+    expect(broken?.['trusted']).toBe(false)
+  })
+
+  it('reports global rows only when no live agent owns the session', async () => {
+    const reply = await api('GET', '/dsh-mcp-setting/api/sessions/sess-idle/mcp')
+    expect(reply.status).toBe(200)
+    expect(reply.body['sessionId']).toBe('sess-idle')
+    expect(reply.body['cwd']).toBeNull()
+    expect(reply.body['projectsEnabled']).toBe(true)
+    const rows = reply.body['servers'] as Array<Record<string, unknown>>
+    expect(rows.every(row => row['source'] === 'global')).toBe(true)
+    expect(rows.map(row => row['serverName'])).toEqual(expect.arrayContaining(['existing', 'profileone']))
+  })
+
+  it('reports the session inventory the composer dock renders', async () => {
+    const dir = (await realpath(join(home, 'project'))).replace(/\\/g, '/')
+    const agent = { id: 'sess-live', session: { header: { cwd: dir } } }
+    state.services = {
+      agents: { get: (id: unknown) => (id === 'sess-live' ? agent : undefined) },
+      workingDirectory: { get: () => dir },
+      tools: { schemas: () => [{ name: 'mcp__ue-assets__thumbnail' }, { name: 'tool_fs' }] },
+    }
+
+    const reply = await api('GET', '/dsh-mcp-setting/api/sessions/sess-live/mcp')
+    expect(reply.status).toBe(200)
+    expect(reply.body['cwd']).toBe(dir)
+    const rows = reply.body['servers'] as Array<Record<string, unknown>>
+    // The workspace is trusted, so its declaration is visible; `broken` was
+    // skipped when the file was parsed, and globals stay visible everywhere.
+    expect(rows).toContainEqual(expect.objectContaining({
+      serverName: 'ue-assets', source: 'project', transport: 'stdio', toolCount: 1, mounted: false,
+    }))
+    expect(rows).toContainEqual(expect.objectContaining({
+      serverName: 'ue-remote', source: 'project', transport: 'streamable-http', toolCount: 0,
+    }))
+    expect(rows.some(row => row['serverName'] === 'broken')).toBe(false)
+    expect(rows).toContainEqual(expect.objectContaining({ serverName: 'existing', source: 'global' }))
+    state.services = {}
+  })
+
+  it('hides workspace-scoped rows from sessions outside their patterns', async () => {
+    await api('PUT', '/dsh-mcp-setting/api/servers/mcp-existing/scope', {
+      mode: 'workspace', patterns: ['E:/OneProject/**'],
+    })
+    let cwd = 'E:/Another/project'
+    state.services = {
+      agents: { get: (id: unknown) => (id === 'sess-other' ? { id, session: { header: { cwd } } } : undefined) },
+      workingDirectory: { get: () => cwd },
+      tools: { schemas: () => [] },
+    }
+
+    const outside = await api('GET', '/dsh-mcp-setting/api/sessions/sess-other/mcp')
+    const outsideRows = outside.body['servers'] as Array<Record<string, unknown>>
+    expect(outsideRows.some(row => row['serverName'] === 'existing')).toBe(false)
+
+    cwd = 'E:/OneProject/Source'
+    const inside = await api('GET', '/dsh-mcp-setting/api/sessions/sess-other/mcp')
+    const insideRows = inside.body['servers'] as Array<Record<string, unknown>>
+    expect(insideRows).toContainEqual(expect.objectContaining({ serverName: 'existing', source: 'workspace' }))
+
+    state.services = {}
+    // Restore the fixture row for the remaining cases.
+    await api('PUT', '/dsh-mcp-setting/api/servers/mcp-existing/scope', { mode: 'global' })
   })
 })

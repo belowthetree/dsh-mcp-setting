@@ -82,8 +82,12 @@ export function listRows(doc: Document, file: string, scope: McpServerScope): Mc
         name: typeof name === 'string' ? name : MCP_CLIENT_NAME,
         disabled: row.get('disabled') === true,
         // File-model rows carry no live state; the Host's route layer replaces
-        // this placeholder with the inferred connection status.
+        // these placeholders with the inferred status, the derived
+        // participation mode, and the runtime's per-session counts.
         status: { state: 'loading', toolCount: 0 },
+        mode: 'global',
+        workspacePatterns: [],
+        workspaceSessions: 0,
         config: isRecord(config) ? plainData(config) as Record<string, unknown> : {},
         scope,
         file,

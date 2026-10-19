@@ -3,7 +3,7 @@ import type { InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-cli
 // Type-only: pulls the settings SlotMap merge (the settings.section seat).
 import type {} from '@deepseek-ai/dsh-client-ui-settings/client'
 import { SERVERS_ROUTE } from '../types.ts'
-import type { McpServerDraft, McpServerStatus, McpServerView, McpTransport } from '../types.ts'
+import type { McpProjectView, McpServerDraft, McpServerMode, McpServerStatus, McpServerView, McpTransport } from '../types.ts'
 import type { McpSettingsInjected } from './index.ts'
 import css from './McpSettingsSection.module.css'
 
@@ -50,6 +50,34 @@ function configText(config: Record<string, unknown>, key: string): string {
   return typeof config[key] === 'string' ? config[key] : ''
 }
 
+/** Split a workspace-pattern textarea value into trimmed, non-empty lines. */
+function splitPatterns(text: string): string[] {
+  return text.split('\n').map(line => line.trim()).filter(line => line.length > 0)
+}
+
+/** Human text of a rejected injected call. */
+function rejectionText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
+}
+
+/** Local wall-clock text for a workspace's newest session; null while unknown. */
+function lastSeenText(lastSeen: number | null): string | null {
+  return lastSeen === null ? null : new Date(lastSeen).toLocaleString()
+}
+
+/** One row's in-flight scope edit: the mode its control shows and its pattern text. */
+interface ScopeDraft {
+  readonly mode: McpServerMode
+  readonly patterns: string
+}
+
+/** Tri-state scope control: the participation modes, in display order. */
+const SCOPE_OPTIONS: readonly { mode: McpServerMode; key: 'mode.global' | 'mode.workspace' | 'mode.disabled' }[] = [
+  { mode: 'global', key: 'mode.global' },
+  { mode: 'workspace', key: 'mode.workspace' },
+  { mode: 'disabled', key: 'mode.disabled' },
+]
+
 /** Endpoint summary line of one server, for the list. */
 function endpointSummary(server: McpServerView): string {
   const config = server.config
@@ -63,7 +91,7 @@ function endpointSummary(server: McpServerView): string {
 
 /** Status-badge copy key for one state; connected carries its tool count. */
 function statusCopy(status: McpServerStatus): {
-  key: 'status.connected' | 'status.connected.plain' | 'status.disconnected'
+  key: 'status.connected' | 'status.connected.plain' | 'status.disconnected' | 'status.workspace'
     | 'status.failed' | 'status.pending' | 'status.unloaded' | 'row.disabled'
   count?: number
 } {
@@ -76,6 +104,7 @@ function statusCopy(status: McpServerStatus): {
     case 'failed': return { key: 'status.failed' }
     case 'loading': return { key: 'status.pending' }
     case 'unloaded': return { key: 'status.unloaded' }
+    case 'workspace': return { key: 'status.workspace' }
     case 'disabled': return { key: 'row.disabled' }
   }
 }
@@ -93,17 +122,23 @@ const statusClass: Record<McpServerStatus['state'], string | undefined> = {
   failed: css.statusFailed,
   loading: css.statusLoading,
   unloaded: css.statusUnloaded,
+  workspace: css.statusWorkspace,
   disabled: css.statusDisabled,
 }
 
 /**
  * The MCP server settings page: lists every mcp-client row across the home
  * and profile patch files, and adds/edits/deletes rows through the Host's
- * `/dsh-mcp-setting/api` routes. Mutations write the patch file and reload the
- * list; the page explains that changes take effect after a restart.
+ * `/dsh-mcp-setting/api` routes. Each row carries a scope control that switches
+ * the server between global loading, per-session workspace mounting (with an
+ * inline path-pattern editor), and disabled. Below the list, the project
+ * section shows the discovered workspace `.dsh/mcp.json` files: a workspace's
+ * declarations mount into its sessions only while the directory is trusted.
+ * Mutations write the patch file, the workspace-rule file, or the trust store
+ * and reload the list.
  */
 export function McpSettingsSection({
-  useMcpServers, reload, add, update, remove, setEnabled, restart, t,
+  useMcpServers, reload, add, update, remove, setScope, setProjectTrust, restart, t,
 }: McpSettingsSectionProps) {
   const snapshot = useMcpServers(state => state)
   const [form, setForm] = useState<McpServerDraft>(blankDraft)
@@ -114,6 +149,12 @@ export function McpSettingsSection({
   const [restarting, setRestarting] = useState(false)
   const [busy, setBusy] = useState(false)
   const [message, setMessage] = useState<Message | null>(null)
+  // Pending scope edit by row id. An entry exists from the moment a row's
+  // scope control changes until the write settles, so the control shows the
+  // user's choice instead of the committed mode while the round-trip runs.
+  const [scopeDrafts, setScopeDrafts] = useState<Record<string, ScopeDraft>>({})
+  // Directory of the one workspace row whose entry detail is expanded.
+  const [expandedProject, setExpandedProject] = useState<string | null>(null)
 
   // Live connection status: silently re-read the list every 5 seconds while
   // the page is open, so reconnect transitions show up without a manual reload.
@@ -155,15 +196,23 @@ export function McpSettingsSection({
     }
   }
 
-  const runMutation = (operation: Promise<string | null>, okText: string): void => {
+  const runMutation = (
+    operation: Promise<string | null>,
+    okText: string,
+    onSettled?: (failure: string | null) => void,
+  ): void => {
     if (busy) return
     setBusy(true)
     setMessage(null)
     void operation.then(
-      failure => { finish(failure, okText) },
+      failure => {
+        onSettled?.(failure)
+        finish(failure, okText)
+      },
       (error: unknown) => {
+        onSettled?.(rejectionText(error))
         setBusy(false)
-        setMessage({ kind: 'error', text: `${t('msg.failed')}${error instanceof Error ? error.message : String(error)}` })
+        setMessage({ kind: 'error', text: `${t('msg.failed')}${rejectionText(error)}` })
       },
     )
   }
@@ -196,11 +245,67 @@ export function McpSettingsSection({
     void reload().catch(() => undefined)
   }
 
-  /** Flip one server's loader `disabled` flag; the harness hot-applies it. */
-  const onToggle = (server: McpServerView): void => {
+  /** Mode one row's scope control shows: its pending edit while one exists. */
+  const shownMode = (server: McpServerView): McpServerMode =>
+    scopeDrafts[server.id]?.mode ?? server.mode
+
+  /** Editor text of one row: the pending edit while it exists, else the stored rule. */
+  const patternText = (server: McpServerView): string =>
+    scopeDrafts[server.id]?.patterns ?? server.workspacePatterns.join('\n')
+
+  /** Record or clear one row's pending scope edit. */
+  const setScopeDraft = (id: string, draft: ScopeDraft | null): void => {
+    setScopeDrafts(current => {
+      const next = { ...current }
+      if (draft === null) delete next[id]
+      else next[id] = draft
+      return next
+    })
+  }
+
+  /**
+   * Switch one row's participation mode. Selecting `workspace` opens the
+   * pattern editor and writes nothing: the Host refuses that mode without a
+   * non-empty pattern list, so the write happens on save.
+   */
+  const onScopeChange = (server: McpServerView, mode: McpServerMode): void => {
+    if (busy || restarting || mode === shownMode(server)) return
+    if (mode === 'workspace') {
+      setScopeDraft(server.id, { mode, patterns: patternText(server) })
+      setMessage(null)
+      return
+    }
+    setScopeDraft(server.id, { mode, patterns: '' })
+    runMutation(setScope(server.id, mode), t(mode === 'global' ? 'msg.enabled' : 'msg.disabled'), () => {
+      setScopeDraft(server.id, null)
+    })
+  }
+
+  /** Write one row's workspace rule; an empty pattern list is refused locally. */
+  const onSavePatterns = (server: McpServerView): void => {
     if (busy || restarting) return
-    const nextDisabled = !server.disabled
-    runMutation(setEnabled(server.id, nextDisabled), t(nextDisabled ? 'msg.disabled' : 'msg.enabled'))
+    const patterns = splitPatterns(patternText(server))
+    if (patterns.length === 0) {
+      setMessage({ kind: 'error', text: `${t('msg.failed')}${t('row.patterns.required')}` })
+      return
+    }
+    runMutation(setScope(server.id, 'workspace', patterns), t('msg.scope.workspace'), failure => {
+      // A failed write keeps the editor text so the patterns stay fixable.
+      if (failure === null) setScopeDraft(server.id, null)
+    })
+  }
+
+  /**
+   * Grant or revoke trust for one workspace directory. A `.dsh/mcp.json`
+   * arrives with the repository and names programs to execute, so the Host
+   * mounts its entries into that directory's sessions only while trusted.
+   */
+  const onTrustProject = (project: McpProjectView): void => {
+    if (busy || restarting) return
+    runMutation(
+      setProjectTrust(project.dir, !project.trusted),
+      t(project.trusted ? 'msg.projectUntrusted' : 'msg.projectTrusted'),
+    )
   }
 
   /**
@@ -247,7 +352,7 @@ export function McpSettingsSection({
       },
       (error: unknown) => {
         setBusy(false)
-        setMessage({ kind: 'error', text: `${t('restart.failed')}${error instanceof Error ? error.message : String(error)}` })
+        setMessage({ kind: 'error', text: `${t('restart.failed')}${rejectionText(error)}` })
       },
     )
   }
@@ -258,12 +363,12 @@ export function McpSettingsSection({
 
   /** Status badge for one row; disabled rows keep the disabled badge instead. */
   const renderStatus = (server: McpServerView): ReactNode => {
-    if (server.disabled) return null
+    if (server.mode === 'disabled') return null
     const copy = statusCopy(server.status)
     return (
       <span
         className={`${css.statusBadge} ${statusClass[server.status.state] ?? ''}`}
-        title={t('status.hint')}
+        title={server.status.state === 'workspace' ? t('status.workspace.hint') : t('status.hint')}
       >
         <span className={css.statusDot} aria-hidden="true" />
         {t(copy.key, copy.count !== undefined ? { count: copy.count } : undefined)}
@@ -297,6 +402,10 @@ export function McpSettingsSection({
         <span className={css.fileLabel}>{t('file.label')}</span>
         <code className={css.filePath}>{snapshot.homeFile ?? '—'}</code>
         <span className={css.restartNote}>{t('applies.restart')}</span>
+      </p>
+      <p className={css.fileLine}>
+        <span className={css.fileLabel}>{t('file.workspace.label')}</span>
+        <code className={css.filePath}>{snapshot.workspaceFile ?? '—'}</code>
       </p>
 
       {statusLine !== null ? <p className={css.messageError}>{statusLine}</p> : null}
@@ -448,26 +557,28 @@ export function McpSettingsSection({
         : (
           <ul className={css.list}>
             {snapshot.servers.map(server => (
-              <li key={server.id} className={server.disabled ? css.rowDisabled : css.row}>
+              <li key={server.id} className={server.mode === 'disabled' ? css.rowDisabled : css.row}>
                 <div className={css.rowMain}>
-                  <label
-                    className={css.switchWrap}
-                    title={server.disabled ? t('row.enable') : t('row.disable')}
+                  <select
+                    className={`${css.input} ${css.scopeSelect}`}
+                    value={shownMode(server)}
+                    onChange={event => { onScopeChange(server, event.target.value as McpServerMode) }}
+                    disabled={busy || restarting}
+                    aria-label={`${t('row.mode.label')} ${configText(server.config, 'serverName') || server.id}`}
                   >
-                    <input
-                      type="checkbox"
-                      className={css.switchInput}
-                      checked={!server.disabled}
-                      onChange={() => { onToggle(server) }}
-                      disabled={busy || restarting}
-                      aria-label={server.disabled ? t('row.enable') : t('row.disable')}
-                    />
-                    <span className={css.switchTrack} aria-hidden="true">
-                      <span className={css.switchThumb} />
-                    </span>
-                  </label>
+                    {SCOPE_OPTIONS.map(option => <option key={option.mode} value={option.mode}>{t(option.key)}</option>)}
+                  </select>
                   <span className={css.rowName}>{configText(server.config, 'serverName') || server.id}</span>
-                  {server.disabled ? <span className={css.badgeDisabled}>{t('row.disabled')}</span> : null}
+                  {server.mode === 'disabled' ? <span className={css.badgeDisabled}>{t('row.disabled')}</span> : null}
+                  {server.mode === 'workspace'
+                    ? (
+                      <span className={css.badgeWorkspace}>
+                        {server.workspaceSessions > 0
+                          ? t('row.workspace.badgeCount', { count: server.workspaceSessions })
+                          : t('row.workspace.badge')}
+                      </span>
+                    )
+                    : null}
                   <code className={css.rowId}>{server.id}</code>
                   <span className={server.scope === 'home' ? css.badgeHome : css.badgeProfile}>
                     {server.scope === 'home' ? t('row.scope.home') : `${t('row.scope.profile')}: ${server.scope.slice('profile:'.length)}`}
@@ -491,10 +602,112 @@ export function McpSettingsSection({
                       <button type="button" className={css.dangerLink} onClick={() => { onDelete(server) }} disabled={busy || restarting}>{t('row.delete')}</button>
                     )}
                 </div>
+                {shownMode(server) === 'workspace'
+                  ? (
+                    <div className={css.workspaceEditor}>
+                      <label className={css.field}>
+                        <span className={css.fieldLabel}>{t('row.patterns.label')}</span>
+                        <textarea
+                          className={css.textarea}
+                          value={patternText(server)}
+                          onChange={event => { setScopeDraft(server.id, { mode: 'workspace', patterns: event.target.value }) }}
+                          placeholder={t('row.patterns.placeholder')}
+                          rows={3}
+                          spellCheck={false}
+                          disabled={busy || restarting}
+                        />
+                      </label>
+                      <div className={css.workspaceActions}>
+                        <button
+                          type="button"
+                          className={css.primaryButton}
+                          onClick={() => { onSavePatterns(server) }}
+                          disabled={busy || restarting}
+                        >
+                          {t('row.patterns.save')}
+                        </button>
+                        <span className={css.fieldHint}>{t('row.patterns.hint')}</span>
+                      </div>
+                    </div>
+                  )
+                  : null}
               </li>
             ))}
           </ul>
         )
+      }
+
+      <h4 className={css.listTitle}>{t('projects.title')}</h4>
+      <p className={css.desc}>{t('projects.desc')}</p>
+      {!snapshot.projectsEnabled
+        ? <p className={css.projectHint}>{t('projects.disabled')}</p>
+        : snapshot.projects.length === 0
+          ? <p className={css.empty}>{t('projects.empty')}</p>
+          : (
+            <ul className={css.list}>
+              {snapshot.projects.map(project => (
+                <li key={project.dir} className={css.row}>
+                  <div className={css.rowMain}>
+                    <span className={project.trusted ? css.badgeTrusted : css.badgeUntrusted}>
+                      {project.trusted ? t('projects.badge.trusted') : t('projects.badge.untrusted')}
+                    </span>
+                    <code className={css.projectDir}>{project.dir}</code>
+                    <span className={css.rowTransport}>{t('projects.entries', { count: project.entries.length })}</span>
+                    <span className={css.projectSeen}>
+                      {`${t('projects.lastSeen')}${lastSeenText(project.lastSeen) ?? t('projects.lastSeen.unknown')}`}
+                    </span>
+                  </div>
+                  {project.error !== null
+                    ? <p className={css.messageError}>{`${t('projects.error')}${project.error}`}</p>
+                    : null}
+                  <div className={css.rowActions}>
+                    <button
+                      type="button"
+                      className={css.linkButton}
+                      onClick={() => { setExpandedProject(current => (current === project.dir ? null : project.dir)) }}
+                      aria-expanded={expandedProject === project.dir}
+                    >
+                      {expandedProject === project.dir ? t('projects.collapse') : t('projects.detail')}
+                    </button>
+                    <button
+                      type="button"
+                      className={project.trusted ? css.ghostButton : css.primaryButton}
+                      onClick={() => { onTrustProject(project) }}
+                      disabled={busy || restarting}
+                    >
+                      {project.trusted ? t('projects.untrust') : t('projects.trust')}
+                    </button>
+                  </div>
+                  {expandedProject === project.dir
+                    ? (
+                      <div className={css.projectDetail}>
+                        <p className={css.fileLine}>
+                          <span className={css.fileLabel}>{t('projects.fileLabel')}</span>
+                          <code className={css.filePath}>{project.file}</code>
+                        </p>
+                        {project.entries.length === 0
+                          ? <p className={css.empty}>{t('projects.entries.empty')}</p>
+                          : (
+                            <ul className={css.projectEntries}>
+                              {project.entries.map(entry => (
+                                <li key={entry.serverName} className={css.projectEntry}>
+                                  <span className={css.projectEntryName}>{entry.serverName}</span>
+                                  <span className={css.rowTransport}>{entry.transport}</span>
+                                  <code className={css.rowCommand}>{entry.summary}</code>
+                                  {entry.cwd !== null
+                                    ? <code className={css.projectEntryCwd}>{`${t('projects.cwd')}${entry.cwd}`}</code>
+                                    : null}
+                                </li>
+                              ))}
+                            </ul>
+                          )}
+                      </div>
+                    )
+                    : null}
+                </li>
+              ))}
+            </ul>
+          )
       }
 
       {message !== null

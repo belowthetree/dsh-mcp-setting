@@ -1,0 +1,141 @@
+/* Composer-dock entry: the MCP chip and its anchored inventory panel. The chip
+   skin comes from the shared Pill primitive; only the anchor sizing, the panel
+   surface, and the row layout live here. */
+
+/* Entry root and panel anchor: shrink-wraps its chip so the placement clamp
+   measures the chip, and keeps the dock's compact reading size. */
+.anchor {
+  display: inline-flex;
+  min-width: 0;
+  font-size: calc(var(--dsh-content-font-size-secondary, 13px) - 1px);
+  line-height: calc(20px + var(--dsh-content-font-delta-secondary, 0px));
+}
+
+/* Portal surface: fixed in the viewport, left/top supplied inline from the
+   anchored-position clamp so the panel keeps its viewport margin instead of
+   hanging off the chip and clipping at the window edge. The theme-owned menu
+   fill is translucent, so the panel carries the menu material's backdrop
+   filter as well; without it the transcript stays legible through the panel. */
+.panel {
+  position: fixed;
+  z-index: 1100;
+  box-sizing: border-box;
+  width: max-content;
+  min-width: min(280px, calc(100vw - 24px));
+  max-width: min(440px, calc(100vw - 24px));
+  max-height: 60vh;
+  overflow-y: auto;
+  padding: 16px;
+  border: 0;
+  border-radius: var(--dsw-radius-lg, 12px);
+  background: var(--dsw-specific-menu, #ffffff);
+  backdrop-filter: var(--dsw-menu-backdrop-filter, blur(40px) saturate(150%));
+  --dsw-elevation-stroke-color: var(--dsw-alias-border-l1);
+  box-shadow: var(--dsw-elevation-prominent, 0 8px 24px rgba(0, 0, 0, 0.18));
+  color: var(--dsw-alias-label-secondary, rgba(128, 128, 128, 0.9));
+  font-size: 12px;
+  line-height: 18px;
+  cursor: default;
+}
+
+/* Panel heading: the section name left, the Session's working directory right. */
+.title {
+  display: flex;
+  justify-content: space-between;
+  gap: 16px;
+  margin-bottom: 8px;
+  color: var(--dsw-alias-label-primary, #1f1f1f);
+  font-weight: 500;
+}
+
+.titleLabel {
+  min-width: 0;
+}
+
+.titleValue {
+  font-family: ui-monospace, monospace;
+  font-size: 11px;
+  max-width: 45%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  opacity: 0.7;
+}
+
+/* Rule under the heading, above the rows. */
+.titleRule {
+  margin-bottom: 10px;
+  border-top: 0.5px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.25));
+}
+
+.error {
+  margin: 0 0 8px;
+  color: var(--dsw-danger, #e5484d);
+  overflow-wrap: anywhere;
+}
+
+.empty {
+  margin: 0;
+  color: var(--dsw-alias-label-tertiary, rgba(128, 128, 128, 0.8));
+}
+
+.rows {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.row {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.rowHead {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.rowName {
+  color: var(--dsw-alias-label-primary, #1f1f1f);
+  font-weight: 500;
+}
+
+/* Source badge: which mechanism put the server in this Session. */
+.rowSource {
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--dsw-border, rgba(128, 128, 128, 0.2));
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+/* Transport reading (`stdio` / `streamable-http`): wire vocabulary, kept verbatim. */
+.rowTransport {
+  color: var(--dsw-alias-label-tertiary, rgba(128, 128, 128, 0.8));
+  font-family: ui-monospace, monospace;
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.rowState {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-left: auto;
+  color: var(--dsw-alias-label-tertiary, rgba(128, 128, 128, 0.8));
+  white-space: nowrap;
+}
+
+.rowSummary {
+  font-family: ui-monospace, monospace;
+  font-size: 11px;
+  opacity: 0.75;
+  overflow-wrap: anywhere;
+}

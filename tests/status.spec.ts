@@ -7,6 +7,7 @@ function row(overrides: Partial<McpServerView> = {}): McpServerView {
   return {
     id: 'mcp-a', name: '@deepseek-ai/dsh-mcp-client', disabled: false,
     status: { state: 'loading', toolCount: 0 },
+    mode: 'global', workspacePatterns: [], workspaceSessions: 0,
     config: { transport: 'stdio', serverName: 'a', command: 'python', args: ['a.py'] },
     scope: 'home', file: 'C:/dsh/cordis.patch.yml',
     ...overrides,
@@ -36,6 +37,12 @@ describe('countServerTools', () => {
 describe('inferServerStatus', () => {
   it('reports disabled before any loader fact', () => {
     expect(inferServerStatus(row({ disabled: true }), entry(FIBER), TOOLS)).toEqual({ state: 'disabled', toolCount: 0 })
+  })
+
+  it('reports workspace for a scoped row regardless of loader facts', () => {
+    const scoped = row({ disabled: true, mode: 'workspace', workspacePatterns: ['E:/Project/ue'] })
+    expect(inferServerStatus(scoped, entry(FIBER), TOOLS)).toEqual({ state: 'workspace', toolCount: 0 })
+    expect(inferServerStatus(scoped, undefined, TOOLS)).toEqual({ state: 'workspace', toolCount: 0 })
   })
 
   it('reports loading while the home row has no loader entry yet', () => {
