@@ -23,11 +23,13 @@ const PLATFORM = {
 
 let registration
 let loadCount = 0
+const required = new Set()
 const window_ = {
   __ModuleLoader__: {
     load({ id, factory }) {
       loadCount += 1
       const exposed = factory((specifier) => {
+        required.add(specifier)
         if (specifier in PLATFORM) return PLATFORM[specifier]
         throw new Error(`unknown platform module: ${specifier}`)
       })
@@ -57,10 +59,19 @@ const ctx = {
     register: (ns, dicts) => { calls.push(['locale.register', ns, Object.keys(dicts)]); return () => {} },
     bind: (ns) => { calls.push(['locale.bind', ns]); return (key) => `${ns}:${key}` },
   },
+  contextMenus: {
+    register: (contribution) => {
+      calls.push(['contextMenus.register', contribution.id, contribution.target, contribution.order])
+      const actions = contribution.resolve({ workspaceId: 'ws', path: 'E:/Project/ue', displayTitle: 'ue' })
+      calls.push(['contextMenus.resolve', actions.map(action => [action.id, action.label, action.icon?.key])])
+      return () => {}
+    },
+  },
+  inject: (deps, callback) => { calls.push(['inject', deps]); callback(ctx); return { dispose: () => {} } },
   slots: {
     inject: (name, fn) => { calls.push(['slots.inject', name]); return fn() },
     register: (spec, component) => {
-      calls.push(['slots.register', spec.name, spec.id, typeof component, Object.keys(spec.inject()).sort()])
+      calls.push(['slots.register', spec.name, spec.id ?? spec.key, typeof component, Object.keys(spec.inject?.() ?? {}).sort()])
       return () => {}
     },
   },
@@ -75,9 +86,16 @@ apply(ctx)
 // Re-registering on a second mount must not throw (hot-reload path).
 apply(ctx)
 
+// The dock entry crashed on an older runtime because it imported the shared
+// primitives package; the bundle must stay on the module table's own entries.
+if (required.has('@deepseek-ai/dsh-client-ui-primitives')) {
+  throw new Error('bundle must not import @deepseek-ai/dsh-client-ui-primitives')
+}
+
 console.log(JSON.stringify({
   bundleId: registration.id,
   exports: Object.keys(registration.exposed),
+  required: [...required].sort(),
   styleTagsAppended: appended.length,
   calls,
 }, null, 1))

@@ -1,7 +1,7 @@
 {
   "name": "dsh-mcp-setting",
-  "version": "0.2.0",
-  "description": "DeepSeek Harness 设置界面管理 MCP 服务器：增删改 cordis.patch.yml 中的 @deepseek-ai/dsh-mcp-client 行，并可按会话工作区挂载",
+  "version": "0.3.1",
+  "description": "DeepSeek Harness 插件：输入框下方按对话启停 MCP 服务器、工作区菜单设置工作区 MCP，并在设置界面管理 cordis.patch.yml 中的 @deepseek-ai/dsh-mcp-client 行",
   "type": "module",
   "main": "./lib/index.js",
   "types": "./lib/types/index.d.ts",

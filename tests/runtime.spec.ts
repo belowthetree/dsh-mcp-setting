@@ -73,7 +73,7 @@ interface Harness {
  * @param options - optional composition switches.
  * @returns the harness handles.
  */
-function harness(options?: { includeSubagents?: boolean; project?: (cwd: string) => Promise<ProjectMount | undefined>; liveAgents?: AgentStub[] }): Harness {
+function harness(options?: { includeSubagents?: boolean; project?: (cwd: string) => Promise<ProjectMount | undefined>; liveAgents?: AgentStub[]; disabled?: (agent: Agent) => Promise<readonly string[]> }): Harness {
   const ctx = new Context()
   const log: MountLog = { mounted: [], disposed: [], contexts: [], failing: new Set() }
   const warnings: unknown[] = []
@@ -91,6 +91,7 @@ function harness(options?: { includeSubagents?: boolean; project?: (cwd: string)
     loadMcpClient: async () => stubModule(log),
     ...options?.includeSubagents === true ? { includeSubagents: true } : {},
     ...options?.project === undefined ? {} : { projectServers: options.project },
+    ...options?.disabled === undefined ? {} : { disabled: options.disabled },
   })
   return {
     ctx,
@@ -342,6 +343,76 @@ describe('workspace configuration files', () => {
     await expect(h.runtime.reconcile()).resolves.toBe(0)
 
     expect(h.log.mounted).toEqual([])
+  })
+})
+
+describe('conversation switches', () => {
+  it('holds back a server the conversation switched off', async () => {
+    const h = harness({ disabled: async () => ['ue'] })
+    h.setRules(withRule(emptyRules(), 'ue-mcp', ['E:/Project/ue']))
+    h.setConfigs({ 'ue-mcp': config('ue') })
+    const agent = stubAgent('E:/Project/ue')
+
+    await created(h.ctx, agent)
+
+    expect(h.log.mounted).toEqual([])
+    expect(h.runtime.mountedServers(agent as Agent)).toEqual([])
+    expect(h.runtime.plannedServers(agent as Agent)).toEqual(['ue'])
+    expect(h.runtime.sessionsUsing('ue-mcp')).toBe(0)
+  })
+
+  it('mounts and unmounts one server without touching the others', async () => {
+    const h = harness()
+    h.setRules(withRule(withRule(emptyRules(), 'a', ['E:/Project/ue']), 'b', ['E:/Project/ue']))
+    h.setConfigs({ a: config('a'), b: config('b') })
+    const agent = stubAgent('E:/Project/ue')
+    await created(h.ctx, agent)
+    expect(h.log.mounted).toEqual(['a', 'b'])
+
+    await expect(h.runtime.setServerMounted(agent as Agent, 'a', false)).resolves.toBe(true)
+    expect(h.log.disposed).toEqual(['a'])
+    expect(h.runtime.mountedServers(agent as Agent)).toEqual(['b'])
+    expect(h.runtime.sessionsUsing('a')).toBe(0)
+    expect(h.runtime.sessionsUsing('b')).toBe(1)
+
+    await expect(h.runtime.setServerMounted(agent as Agent, 'a', true)).resolves.toBe(true)
+    expect(h.log.mounted).toEqual(['a', 'b', 'a'])
+    expect(h.runtime.mountedServers(agent as Agent)).toEqual(['b', 'a'])
+    expect(h.runtime.sessionsUsing('a')).toBe(1)
+  })
+
+  it('releases the scope with the last server and mints a new one for a later mount', async () => {
+    const h = harness()
+    h.setRules(withRule(emptyRules(), 'a', ['E:/Project/ue']))
+    h.setConfigs({ a: config('a') })
+    const agent = stubAgent('E:/Project/ue')
+    await created(h.ctx, agent)
+
+    await h.runtime.setServerMounted(agent as Agent, 'a', false)
+    expect(h.log.disposed).toEqual(['a'])
+
+    await h.runtime.setServerMounted(agent as Agent, 'a', true)
+    expect(h.log.mounted).toEqual(['a', 'a'])
+    expect(h.log.contexts).toHaveLength(2)
+    expect(scopeOf(h.log.contexts[1] as Context)).toBe(agent as Agent)
+  })
+
+  it('reports a server it does not plan for the Agent', async () => {
+    const h = harness()
+    const agent = stubAgent('E:/Project/ue')
+    await created(h.ctx, agent)
+
+    await expect(h.runtime.setServerMounted(agent as Agent, 'ghost', true)).resolves.toBe(false)
+  })
+
+  it('counts only Agents that gained a mount when reconciling', async () => {
+    const held = stubAgent('E:/Project/ue')
+    const h = harness({ liveAgents: [held], disabled: async () => ['ue'] })
+    h.setRules(withRule(emptyRules(), 'ue-mcp', ['E:/Project/ue']))
+    h.setConfigs({ 'ue-mcp': config('ue') })
+
+    await expect(h.runtime.reconcile()).resolves.toBe(0)
+    expect(h.runtime.plannedServers(held as Agent)).toEqual(['ue'])
   })
 })
 

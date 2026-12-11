@@ -5,21 +5,34 @@
  * no Node, cordis, or filesystem imports, so tests exercise them directly.
  *
  * A pattern is matched against a Session's working directory. `*` matches
- * within one path segment, `**` spans segments (`**​/` also matches zero
- * segments), `?` matches one character, and a pattern that names a directory
- * also covers everything below it. Windows matching is case-insensitive.
+ * within one path segment, `**` spans segments (a `**` followed by a slash
+ * also matches zero segments), `?` matches one character, and a pattern that
+ * names a directory also covers everything below it. Windows matching is
+ * case-insensitive.
+ *
+ * The document also stores the MCP on/off selections: one record per workspace
+ * (the default for its conversations) and one record per conversation that
+ * overrode that default.
  */
 
 import type { McpServerMode, McpWorkspaceRule } from './types.ts'
 
-/** Rules-document version written by this plugin. Version 1 (rules only) is still accepted. */
-export const WORKSPACE_RULES_VERSION = 2
+/** Rules-document version written by this plugin. Versions 1 and 2 are still accepted. */
+export const WORKSPACE_RULES_VERSION = 3
 /** File name of the rules document inside the harness home. */
 export const WORKSPACE_RULES_FILENAME = 'dsh-mcp-setting.workspaces.json'
 /** Maximum patterns stored for one server. */
 export const MAX_PATTERNS = 64
 /** Maximum length of one pattern. */
 export const MAX_PATTERN_LENGTH = 512
+/** Maximum server names stored in one selection. */
+export const MAX_DISABLED_SERVERS = 256
+/** Maximum conversation records kept; the least recently changed are dropped first. */
+export const MAX_SESSION_RECORDS = 500
+/** Maximum length of one stored conversation id. */
+export const MAX_SESSION_ID_LENGTH = 128
+/** Server names the document accepts (the mcp-client vocabulary plus dots). */
+export const SERVER_NAME_PATTERN = /^[A-Za-z0-9_.-]{1,64}$/
 
 /** One workspace record: the trust decision for its `.dsh/mcp.json`. */
 export interface WorkspaceProjectRecord {
@@ -29,19 +42,37 @@ export interface WorkspaceProjectRecord {
   lastSeen: number
 }
 
+/** One workspace's default MCP selection. */
+export interface WorkspaceMcpRecord {
+  /** Server names the workspace's conversations must not use. */
+  disabled: string[]
+}
+
+/** One conversation's own MCP selection. */
+export interface SessionMcpRecord {
+  /** Server names this conversation must not use. */
+  disabled: string[]
+  /** Epoch ms of the last change; older records are pruned first. */
+  updatedAt: number
+}
+
 /** The workspace rules document stored on disk. */
 export interface WorkspaceRulesDocument {
-  /** Format version; versions 1 and 2 are accepted, writes emit {@link WORKSPACE_RULES_VERSION}. */
+  /** Format version; versions 1 to 3 are accepted, writes emit {@link WORKSPACE_RULES_VERSION}. */
   version: number
   /** One rule per mcp-client row id; a row without an entry is global. */
   servers: Record<string, McpWorkspaceRule>
   /** One record per discovered workspace directory. */
   projects: Record<string, WorkspaceProjectRecord>
+  /** One record per workspace directory; a workspace without an entry allows every server. */
+  workspaces: Record<string, WorkspaceMcpRecord>
+  /** One record per conversation that overrode its workspace's selection. */
+  sessions: Record<string, SessionMcpRecord>
 }
 
 /** An empty document, used when the rules file does not exist yet. */
 export function emptyRules(): WorkspaceRulesDocument {
-  return { version: WORKSPACE_RULES_VERSION, servers: {}, projects: {} }
+  return { version: WORKSPACE_RULES_VERSION, servers: {}, projects: {}, workspaces: {}, sessions: {} }
 }
 
 /** Whether a parsed JSON value is a plain object. */
@@ -83,6 +114,41 @@ export function normalizePatterns(input: readonly unknown[]): string[] {
     if (!out.includes(pattern)) out.push(pattern)
   }
   return out
+}
+
+/**
+ * Validate and normalize a list of server names.
+ * @param input - raw names from the request body or the rules file.
+ * @returns the names without duplicates, order preserved.
+ * @throws Error with a user-facing message when a name is not a string, is
+ * empty, is not a server name, or the list exceeds {@link MAX_DISABLED_SERVERS}.
+ */
+export function normalizeServerNames(input: readonly unknown[]): string[] {
+  if (input.length > MAX_DISABLED_SERVERS) {
+    throw new Error(`停用的服务器最多 ${MAX_DISABLED_SERVERS} 个`)
+  }
+  const out: string[] = []
+  for (const entry of input) {
+    if (typeof entry !== 'string') throw new Error('服务器名称必须是字符串')
+    if (!SERVER_NAME_PATTERN.test(entry)) throw new Error(`服务器名称「${entry}」不合法`)
+    if (!out.includes(entry)) out.push(entry)
+  }
+  return out
+}
+
+/**
+ * Validate one conversation id.
+ * @param value - raw id from the request path or the rules file.
+ * @returns the id.
+ * @throws Error with a user-facing message when the id is not a usable string.
+ */
+export function normalizeSessionId(value: unknown): string {
+  if (typeof value !== 'string' || value.length === 0 || value.length > MAX_SESSION_ID_LENGTH) {
+    throw new Error('会话 id 不合法')
+  }
+  // Control characters never belong in a stored key.
+  if (/[\u0000-\u001f\u007f]/.test(value)) throw new Error('会话 id 不合法')
+  return value
 }
 
 /**
@@ -181,7 +247,7 @@ export function parseRulesDocument(text: string | undefined): WorkspaceRulesDocu
   }
   if (!isRecord(raw)) throw new Error('工作区规则文件必须是 JSON 对象')
   const version = raw['version']
-  if (version !== undefined && version !== 1 && version !== WORKSPACE_RULES_VERSION) {
+  if (version !== undefined && version !== 1 && version !== 2 && version !== WORKSPACE_RULES_VERSION) {
     throw new Error(`工作区规则文件版本不受支持：${String(version)}`)
   }
   const rawServers = raw['servers']
@@ -207,7 +273,36 @@ export function parseRulesDocument(text: string | undefined): WorkspaceRulesDocu
       lastSeen: typeof lastSeen === 'number' && Number.isFinite(lastSeen) ? lastSeen : 0,
     }
   }
-  return { version: WORKSPACE_RULES_VERSION, servers, projects }
+  const rawWorkspaces = raw['workspaces']
+  if (rawWorkspaces !== undefined && !isRecord(rawWorkspaces)) throw new Error('工作区规则文件的 workspaces 必须是对象')
+  const workspaces: Record<string, WorkspaceMcpRecord> = {}
+  for (const [dir, value] of Object.entries(rawWorkspaces ?? {})) {
+    if (!isRecord(value)) throw new Error(`工作区 MCP 设置「${dir}」必须是对象`)
+    const rawDisabled = value['disabled']
+    if (rawDisabled !== undefined && !Array.isArray(rawDisabled)) {
+      throw new Error(`工作区 MCP 设置「${dir}」的 disabled 必须是数组`)
+    }
+    const disabled = normalizeServerNames(rawDisabled ?? [])
+    // A workspace that disables nothing is the default; keep the file free of
+    // entries that say nothing.
+    if (disabled.length > 0) workspaces[normalizePath(dir)] = { disabled }
+  }
+  const rawSessions = raw['sessions']
+  if (rawSessions !== undefined && !isRecord(rawSessions)) throw new Error('工作区规则文件的 sessions 必须是对象')
+  const sessions: Record<string, SessionMcpRecord> = {}
+  for (const [id, value] of Object.entries(rawSessions ?? {})) {
+    if (!isRecord(value)) throw new Error(`会话 MCP 设置「${id}」必须是对象`)
+    const rawDisabled = value['disabled']
+    if (rawDisabled !== undefined && !Array.isArray(rawDisabled)) {
+      throw new Error(`会话 MCP 设置「${id}」的 disabled 必须是数组`)
+    }
+    const updatedAt = value['updatedAt']
+    sessions[normalizeSessionId(id)] = {
+      disabled: normalizeServerNames(rawDisabled ?? []),
+      updatedAt: typeof updatedAt === 'number' && Number.isFinite(updatedAt) ? updatedAt : 0,
+    }
+  }
+  return { version: WORKSPACE_RULES_VERSION, servers, projects, workspaces, sessions }
 }
 
 /**
@@ -217,7 +312,13 @@ export function parseRulesDocument(text: string | undefined): WorkspaceRulesDocu
  */
 export function serializeRulesDocument(document: WorkspaceRulesDocument): string {
   return `${JSON.stringify(
-    { version: WORKSPACE_RULES_VERSION, servers: document.servers, projects: document.projects },
+    {
+      version: WORKSPACE_RULES_VERSION,
+      servers: document.servers,
+      projects: document.projects,
+      workspaces: document.workspaces,
+      sessions: document.sessions,
+    },
     null,
     2,
   )}\n`
@@ -245,6 +346,20 @@ export function modeOf(disabled: boolean, patterns: readonly string[]): McpServe
   return disabled ? 'disabled' : 'global'
 }
 
+/** Copy a document with one field replaced; the input is not mutated. */
+function withFields(
+  rules: WorkspaceRulesDocument,
+  fields: Partial<Pick<WorkspaceRulesDocument, 'servers' | 'projects' | 'workspaces' | 'sessions'>>,
+): WorkspaceRulesDocument {
+  return {
+    version: WORKSPACE_RULES_VERSION,
+    servers: fields.servers ?? rules.servers,
+    projects: fields.projects ?? rules.projects,
+    workspaces: fields.workspaces ?? rules.workspaces,
+    sessions: fields.sessions ?? rules.sessions,
+  }
+}
+
 /**
  * Return a copy of the document with one rule set or cleared.
  * @param rules - the current document.
@@ -260,7 +375,7 @@ export function withRule(
   const servers = { ...rules.servers }
   if (patterns.length === 0) delete servers[id]
   else servers[id] = { patterns: [...patterns] }
-  return { version: WORKSPACE_RULES_VERSION, servers, projects: rules.projects }
+  return withFields(rules, { servers })
 }
 
 /**
@@ -286,9 +401,73 @@ export function withProject(
   patch: Partial<WorkspaceProjectRecord>,
 ): WorkspaceRulesDocument {
   const previous = rules.projects[dir] ?? { trusted: false, lastSeen: 0 }
-  return {
-    version: WORKSPACE_RULES_VERSION,
-    servers: rules.servers,
-    projects: { ...rules.projects, [dir]: { ...previous, ...patch } },
+  return withFields(rules, { projects: { ...rules.projects, [dir]: { ...previous, ...patch } } })
+}
+
+/**
+ * Read one workspace's MCP selection.
+ * @param rules - the rules document.
+ * @param path - normalized workspace directory.
+ * @returns the record, or undefined when the workspace stores no selection.
+ */
+export function workspaceMcpOf(rules: WorkspaceRulesDocument, path: string): WorkspaceMcpRecord | undefined {
+  return rules.workspaces[path]
+}
+
+/**
+ * Return a copy of the document with one workspace's MCP selection replaced.
+ * @param rules - the current document.
+ * @param path - normalized workspace directory.
+ * @param disabled - normalized server names; an empty list removes the record.
+ * @returns the next document; the input is not mutated.
+ */
+export function withWorkspaceMcp(
+  rules: WorkspaceRulesDocument,
+  path: string,
+  disabled: readonly string[],
+): WorkspaceRulesDocument {
+  const workspaces = { ...rules.workspaces }
+  if (disabled.length === 0) delete workspaces[path]
+  else workspaces[path] = { disabled: [...disabled] }
+  return withFields(rules, { workspaces })
+}
+
+/**
+ * Read one conversation's own MCP selection.
+ * @param rules - the rules document.
+ * @param sessionId - conversation id.
+ * @returns the record, or undefined when the conversation follows its workspace.
+ */
+export function sessionMcpOf(rules: WorkspaceRulesDocument, sessionId: string): SessionMcpRecord | undefined {
+  return rules.sessions[sessionId]
+}
+
+/**
+ * Return a copy of the document with one conversation's MCP selection replaced
+ * or removed, pruned to {@link MAX_SESSION_RECORDS} most recently changed
+ * records so the file cannot grow without bound.
+ * @param rules - the current document.
+ * @param sessionId - conversation id.
+ * @param disabled - normalized server names; null removes the record.
+ * @param now - epoch ms recorded as the change time.
+ * @returns the next document; the input is not mutated.
+ */
+export function withSessionMcp(
+  rules: WorkspaceRulesDocument,
+  sessionId: string,
+  disabled: readonly string[] | null,
+  now: number,
+): WorkspaceRulesDocument {
+  const sessions: Record<string, SessionMcpRecord> = { ...rules.sessions }
+  if (disabled === null) delete sessions[sessionId]
+  else sessions[sessionId] = { disabled: [...disabled], updatedAt: now }
+  const ids = Object.keys(sessions)
+  if (ids.length > MAX_SESSION_RECORDS) {
+    const ranked = ids.sort((left, right) => {
+      const byTime = (sessions[right]?.updatedAt ?? 0) - (sessions[left]?.updatedAt ?? 0)
+      return byTime !== 0 ? byTime : left.localeCompare(right)
+    })
+    for (const id of ranked.slice(MAX_SESSION_RECORDS)) delete sessions[id]
   }
+  return withFields(rules, { sessions })
 }

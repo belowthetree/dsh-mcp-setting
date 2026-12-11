@@ -1,16 +1,23 @@
 import { describe, expect, it } from 'vitest'
 import {
+  MAX_DISABLED_SERVERS,
   MAX_PATTERNS,
+  MAX_SESSION_RECORDS,
   emptyRules,
   matchServerIds,
   modeOf,
   normalizePatterns,
   normalizePath,
+  normalizeServerNames,
   parseRulesDocument,
   patternsOf,
   ruleMatches,
   serializeRulesDocument,
+  sessionMcpOf,
   withRule,
+  withSessionMcp,
+  withWorkspaceMcp,
+  workspaceMcpOf,
 } from '../src/workspaces.ts'
 
 describe('normalizePath', () => {
@@ -124,5 +131,62 @@ describe('rules document', () => {
     expect(patternsOf(before, 'ue')).toEqual(['E:/Project/ue'])
     expect(patternsOf(after, 'ue')).toEqual([])
     expect(after.servers).not.toHaveProperty('ue')
+  })
+})
+
+describe('MCP selections', () => {
+  it('round-trips workspace and conversation selections', () => {
+    let rules = withWorkspaceMcp(emptyRules(), 'E:/Project/ue', ['alpha', 'beta'])
+    rules = withSessionMcp(rules, 'sess-a', ['alpha'], 10)
+    expect(parseRulesDocument(serializeRulesDocument(rules))).toEqual(rules)
+    expect(workspaceMcpOf(rules, 'E:/Project/ue')).toEqual({ disabled: ['alpha', 'beta'] })
+    expect(sessionMcpOf(rules, 'sess-a')).toEqual({ disabled: ['alpha'], updatedAt: 10 })
+  })
+
+  it('accepts a version 2 document without selections', () => {
+    expect(parseRulesDocument('{"version":2,"servers":{},"projects":{}}')).toEqual(emptyRules())
+  })
+
+  it('drops a workspace that disables nothing and normalizes its key', () => {
+    const parsed = parseRulesDocument(JSON.stringify({
+      workspaces: { 'E:\\Project\\ue\\': { disabled: [] }, 'D:/x': { disabled: ['alpha'] } },
+    }))
+    expect(parsed.workspaces).toEqual({ 'D:/x': { disabled: ['alpha'] } })
+  })
+
+  it('rejects malformed selections with an actionable message', () => {
+    expect(() => parseRulesDocument('{"workspaces":[]}')).toThrow('workspaces 必须是对象')
+    expect(() => parseRulesDocument('{"workspaces":{"D:/x":{"disabled":"alpha"}}}')).toThrow('disabled 必须是数组')
+    expect(() => parseRulesDocument('{"workspaces":{"D:/x":{"disabled":["bad name"]}}}')).toThrow('不合法')
+    expect(() => parseRulesDocument('{"sessions":[]}')).toThrow('sessions 必须是对象')
+    expect(() => parseRulesDocument('{"sessions":{"sess":{"disabled":[42]}}}')).toThrow('必须是字符串')
+    expect(() => parseRulesDocument('{"sessions":{"":{"disabled":[]}}}')).toThrow('会话 id 不合法')
+  })
+
+  it('withWorkspaceMcp and withSessionMcp leave the input untouched', () => {
+    const before = emptyRules()
+    const after = withSessionMcp(withWorkspaceMcp(before, 'D:/x', ['alpha']), 'sess-a', ['beta'], 5)
+    expect(before).toEqual(emptyRules())
+    expect(after.workspaces).toEqual({ 'D:/x': { disabled: ['alpha'] } })
+    expect(after.sessions).toEqual({ 'sess-a': { disabled: ['beta'], updatedAt: 5 } })
+    expect(workspaceMcpOf(withWorkspaceMcp(after, 'D:/x', []), 'D:/x')).toBeUndefined()
+    expect(sessionMcpOf(withSessionMcp(after, 'sess-a', null, 6), 'sess-a')).toBeUndefined()
+  })
+
+  it('keeps the most recently changed conversations when pruning', () => {
+    let rules = emptyRules()
+    for (let index = 0; index < MAX_SESSION_RECORDS + 5; index += 1) {
+      rules = withSessionMcp(rules, `sess-${index}`, [], index)
+    }
+    expect(Object.keys(rules.sessions)).toHaveLength(MAX_SESSION_RECORDS)
+    expect(sessionMcpOf(rules, 'sess-0')).toBeUndefined()
+    expect(sessionMcpOf(rules, `sess-${MAX_SESSION_RECORDS + 4}`)).toBeDefined()
+  })
+
+  it('normalizes server names', () => {
+    expect(normalizeServerNames(['alpha', 'alpha', 'beta'])).toEqual(['alpha', 'beta'])
+    expect(() => normalizeServerNames(['has space'])).toThrow('不合法')
+    expect(() => normalizeServerNames(Array.from({ length: MAX_DISABLED_SERVERS + 1 }, (_, index) => `s${index}`)))
+      .toThrow(`最多 ${MAX_DISABLED_SERVERS} 个`)
   })
 })

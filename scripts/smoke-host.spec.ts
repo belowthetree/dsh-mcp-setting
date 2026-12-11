@@ -89,6 +89,28 @@ function servers(reply: Reply): Array<Record<string, unknown>> {
   return reply.body['servers'] as Array<Record<string, unknown>>
 }
 
+/** The two fixture rows as the composed loader reports them (both activated). */
+function loaderEntries(): unknown[] {
+  return [
+    {
+      options: {
+        id: 'mcp-existing',
+        name: '@deepseek-ai/dsh-mcp-client',
+        config: { serverName: 'existing', transport: 'stdio', command: 'npx', args: ['-y', 'existing-mcp'] },
+      },
+      fiber: {},
+    },
+    {
+      options: {
+        id: 'mcp-profile',
+        name: '@deepseek-ai/dsh-mcp-client',
+        config: { serverName: 'profileone', transport: 'streamable-http', url: 'http://127.0.0.1:9998/mcp' },
+      },
+      fiber: {},
+    },
+  ]
+}
+
 beforeAll(async () => {
   home = await mkdtemp(join(tmpdir(), 'dsh-mcp-setting-smoke-'))
   await mkdir(join(home, 'profiles', 'web'), { recursive: true })
@@ -251,8 +273,8 @@ describe('host route layer on DSH 0.2.0-rc.2', () => {
     expect((await reply).status).toBe(403)
   })
 
-  it('attaches the workspace runtime to the Agent lifecycle', () => {
-    expect([...state.listeners.keys()].sort()).toEqual(['agent/created', 'agent/disposed'])
+  it('attaches the workspace runtime and the conversation switches to the Agent lifecycle', () => {
+    expect([...state.listeners.keys()].sort()).toEqual(['agent/created', 'agent/disposed', 'tools/change'])
   })
 
   it('scopes a server to workspaces without leaving it enabled in the patch file', async () => {
@@ -271,9 +293,11 @@ describe('host route layer on DSH 0.2.0-rc.2', () => {
     expect(await readFile(join(home, 'cordis.patch.yml'), 'utf8')).toContain('disabled: true')
     const rules = JSON.parse(await readFile(join(home, 'dsh-mcp-setting.workspaces.json'), 'utf8')) as unknown
     expect(rules).toEqual({
-      version: 2,
+      version: 3,
       servers: { 'mcp-existing': { patterns: ['E:/Project/ue', 'D:/Other'] } },
       projects: {},
+      workspaces: {},
+      sessions: {},
     })
   })
 
@@ -345,11 +369,11 @@ describe('host route layer on DSH 0.2.0-rc.2', () => {
     await rm(rulesFile, { force: true })
   })
 
-  /** Dispatch the serial `agent/created` event the plugin's runtime listens to. */
-  async function sessionCreated(cwd: string): Promise<void> {
-    const listener = state.listeners.get('agent/created')?.[0]
-    if (listener === undefined) throw new Error('plugin did not register the runtime listener')
-    await listener({ agent: { session: { header: { cwd } } }, source: 'startup' } as never)
+  /** Dispatch the serial `agent/created` event the runtime and the switches listen to. */
+  async function sessionCreated(cwd: string, agent: Record<string, unknown> = { session: { header: { cwd } } }): Promise<void> {
+    const listeners = state.listeners.get('agent/created') ?? []
+    if (listeners.length === 0) throw new Error('plugin did not register the runtime listener')
+    for (const listener of listeners) await listener({ agent, source: 'startup' } as never)
   }
 
   it('discovers a workspace .dsh/mcp.json when a session runs there', async () => {
@@ -389,7 +413,7 @@ describe('host route layer on DSH 0.2.0-rc.2', () => {
       version: number
       projects: Record<string, { trusted: boolean, lastSeen: number }>
     }
-    expect(stored.version).toBe(2)
+    expect(stored.version).toBe(3)
     expect(stored.projects[dir]).toMatchObject({ trusted: true })
   })
 
@@ -411,14 +435,19 @@ describe('host route layer on DSH 0.2.0-rc.2', () => {
   })
 
   it('reports global rows only when no live agent owns the session', async () => {
+    state.services = { loader: { entries: loaderEntries } }
     const reply = await api('GET', '/dsh-mcp-setting/api/sessions/sess-idle/mcp')
     expect(reply.status).toBe(200)
     expect(reply.body['sessionId']).toBe('sess-idle')
+    expect(reply.body['rootSessionId']).toBe('sess-idle')
     expect(reply.body['cwd']).toBeNull()
     expect(reply.body['projectsEnabled']).toBe(true)
+    expect(reply.body['origin']).toBe('default')
     const rows = reply.body['servers'] as Array<Record<string, unknown>>
     expect(rows.every(row => row['source'] === 'global')).toBe(true)
     expect(rows.map(row => row['serverName'])).toEqual(expect.arrayContaining(['existing', 'profileone']))
+    expect(rows.every(row => row['enabled'] === true)).toBe(true)
+    state.services = {}
   })
 
   it('reports the session inventory the composer dock renders', async () => {
@@ -428,6 +457,7 @@ describe('host route layer on DSH 0.2.0-rc.2', () => {
       agents: { get: (id: unknown) => (id === 'sess-live' ? agent : undefined) },
       workingDirectory: { get: () => dir },
       tools: { schemas: () => [{ name: 'mcp__ue-assets__thumbnail' }, { name: 'tool_fs' }] },
+      loader: { entries: loaderEntries },
     }
 
     const reply = await api('GET', '/dsh-mcp-setting/api/sessions/sess-live/mcp')
@@ -437,7 +467,7 @@ describe('host route layer on DSH 0.2.0-rc.2', () => {
     // The workspace is trusted, so its declaration is visible; `broken` was
     // skipped when the file was parsed, and globals stay visible everywhere.
     expect(rows).toContainEqual(expect.objectContaining({
-      serverName: 'ue-assets', source: 'project', transport: 'stdio', toolCount: 1, mounted: false,
+      serverName: 'ue-assets', source: 'project', transport: 'stdio', toolCount: 1, mounted: false, enabled: true,
     }))
     expect(rows).toContainEqual(expect.objectContaining({
       serverName: 'ue-remote', source: 'project', transport: 'streamable-http', toolCount: 0,
@@ -445,6 +475,83 @@ describe('host route layer on DSH 0.2.0-rc.2', () => {
     expect(rows.some(row => row['serverName'] === 'broken')).toBe(false)
     expect(rows).toContainEqual(expect.objectContaining({ serverName: 'existing', source: 'global' }))
     state.services = {}
+  })
+
+  it('switches one server off for a conversation and back to its workspace', async () => {
+    const dir = (await realpath(join(home, 'project'))).replace(/\\/g, '/')
+    const agent = { id: 'sess-live', session: { header: { cwd: dir } } }
+    state.services = {
+      agents: { get: (id: unknown) => (id === 'sess-live' ? agent : undefined) },
+      workingDirectory: { get: () => dir },
+      tools: { schemas: () => [{ name: 'mcp__ue-assets__thumbnail' }, { name: 'mcp__existing__ping' }] },
+      loader: { entries: loaderEntries },
+    }
+    // The Agent went through creation, so the runtime plans its workspace
+    // servers (mounting fails in this stub context and is contained).
+    await sessionCreated(dir, agent)
+
+    const off = await api('PUT', '/dsh-mcp-setting/api/sessions/sess-live/mcp', { serverName: 'ue-assets', enabled: false })
+    expect(off.status).toBe(200)
+    expect(off.body['overridden']).toBe(true)
+    expect(off.body['origin']).toBe('session')
+    const rows = off.body['servers'] as Array<Record<string, unknown>>
+    expect(rows.find(row => row['serverName'] === 'ue-assets')).toMatchObject({ enabled: false, controllable: true })
+    expect(rows.find(row => row['serverName'] === 'existing')).toMatchObject({ enabled: true })
+    const stored = JSON.parse(await readFile(join(home, 'dsh-mcp-setting.workspaces.json'), 'utf8')) as {
+      sessions: Record<string, { disabled: string[] }>
+    }
+    expect(stored.sessions['sess-live']?.disabled).toEqual(['ue-assets'])
+
+    const reset = await api('PUT', '/dsh-mcp-setting/api/sessions/sess-live/mcp', { reset: true })
+    expect(reset.status).toBe(200)
+    expect(reset.body['overridden']).toBe(false)
+    expect(reset.body['origin']).toBe('default')
+    state.services = {}
+  })
+
+  it('rejects a malformed switch request', async () => {
+    const bad = await api('PUT', '/dsh-mcp-setting/api/sessions/sess-live/mcp', { serverName: 'bad name', enabled: false })
+    expect(bad.status).toBe(400)
+    expect(bad.body['code']).toBe('INVALID_SERVER_NAME')
+    const flag = await api('PUT', '/dsh-mcp-setting/api/sessions/sess-live/mcp', { serverName: 'existing', enabled: 'no' })
+    expect(flag.status).toBe(400)
+    expect(flag.body['code']).toBe('INVALID_FIELD')
+  })
+
+  it('stores a workspace default that its conversations follow', async () => {
+    const dir = (await realpath(join(home, 'project'))).replace(/\\/g, '/')
+    state.services = { loader: { entries: loaderEntries } }
+    const listed = await api('GET', `/dsh-mcp-setting/api/workspaces/mcp?path=${encodeURIComponent(dir)}`)
+    expect(listed.status).toBe(200)
+    expect(listed.body['path']).toBe(dir)
+    expect(listed.body['configured']).toBe(false)
+    const before = listed.body['servers'] as Array<Record<string, unknown>>
+    expect(before.find(row => row['serverName'] === 'existing')).toMatchObject({ enabled: true, source: 'global' })
+
+    const off = await api('PUT', '/dsh-mcp-setting/api/workspaces/mcp', { path: dir, serverName: 'existing', enabled: false })
+    expect(off.status).toBe(200)
+    expect(off.body['configured']).toBe(true)
+    const after = off.body['servers'] as Array<Record<string, unknown>>
+    expect(after.find(row => row['serverName'] === 'existing')).toMatchObject({ enabled: false })
+
+    const agent = { id: 'sess-ws', session: { header: { cwd: dir } } }
+    state.services = {
+      agents: { get: (id: unknown) => (id === 'sess-ws' ? agent : undefined) },
+      workingDirectory: { get: () => dir },
+      tools: { schemas: () => [] },
+      loader: { entries: loaderEntries },
+      workspaceRegistry: { list: () => [{ path: dir, sessionIds: ['sess-ws'] }] },
+    }
+    const session = await api('GET', '/dsh-mcp-setting/api/sessions/sess-ws/mcp')
+    expect(session.body['origin']).toBe('workspace')
+    expect(session.body['workspacePath']).toBe(dir)
+    const rows = session.body['servers'] as Array<Record<string, unknown>>
+    expect(rows.find(row => row['serverName'] === 'existing')).toMatchObject({ enabled: false })
+    state.services = {}
+
+    const relative = await api('GET', '/dsh-mcp-setting/api/workspaces/mcp?path=relative')
+    expect(relative.status).toBe(400)
+    expect(relative.body['code']).toBe('INVALID_DIR')
   })
 
   it('hides workspace-scoped rows from sessions outside their patterns', async () => {

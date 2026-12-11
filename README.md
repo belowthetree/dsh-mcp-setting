@@ -1,10 +1,13 @@
 # dsh-mcp-setting
 
-DeepSeek Harness 插件：在「设置」界面管理 DSH 配置文件里的 MCP 服务器。
+DeepSeek Harness 插件：按对话启停 MCP 服务器、按工作区设置默认 MCP，并在「设置」界面管理 DSH 配置文件里的 MCP 服务器。
 
 ## 功能
 
-设置面板新增「MCP 服务器」页面，直接增删改 `cordis.patch.yml` 中的
+- **对话开关**：输入框下方新增 `MCP · 已启用/总数` 控件，点开逐台开关当前对话的 MCP 服务器（见「按对话启停 MCP」）。
+- **工作区菜单**：工作区行的「…」菜单新增「MCP 设置」，设置该工作区对话的默认 MCP（见「工作区 MCP 设置」）。
+
+设置面板另有「MCP 服务器」页面，直接增删改 `cordis.patch.yml` 中的
 `@deepseek-ai/dsh-mcp-client` 行：
 
 - **列表**：展示 `$DSH_HOME/cordis.patch.yml`（主配置）与
@@ -22,9 +25,6 @@ DeepSeek Harness 插件：在「设置」界面管理 DSH 配置文件里的 MCP
   生效的会话数。
 - **项目配置**：识别工作区自带的 `.dsh/mcp.json`（见下节），逐目录展示并需要显式「信任」
   才会挂载；条目、解析错误与会话免于启动的执行命令都先在页面上可见。
-- **会话信息条**：输入框下方的信息条新增 `MCP` 计数控件，显示当前会话可用的 MCP 服务器
-  数量；点击展开小窗，逐条列出服务器名、来源（全局 / 工作区 / 项目）、状态与已注册工具数、
-  以及启动命令或地址。点击其它控件或按 Esc 即关闭，与信息条上的统计控件一致。
 - **重启**：页面顶部「重启 DSH」按钮（两次点击确认），以原命令行重新拉起 DSH
   进程，页面自动刷新等待应用恢复。
 - **新增**：写入主配置文件（`$DSH_HOME/cordis.patch.yml`），自描述头注释自动补齐。
@@ -58,10 +58,13 @@ DSH 的配置行是进程级的，没有「进入某个目录自动开关 MCP」
   写到目录时同时覆盖其子目录（`E:/Project/ue` 也匹配 `E:/Project/ue/Source/Game`）。
 - 路径按正斜杠归一化，Windows 上大小写不敏感，`\` 与 `/` 等价。
 - 规则文件：`$DSH_HOME/dsh-mcp-setting.workspaces.json`
-  （`{ "version": 2, "servers": { "<行 id>": { "patterns": ["E:/Project/**"] } },
-  "projects": { "<目录绝对路径>": { "trusted": true, "lastSeen": 0 } } }`），
+  （`{ "version": 3, "servers": { "<行 id>": { "patterns": ["E:/Project/**"] } },
+  "projects": { "<目录绝对路径>": { "trusted": true, "lastSeen": 0 } },
+  "workspaces": { "<工作区目录>": { "disabled": ["<serverName>"] } },
+  "sessions": { "<会话 id>": { "disabled": ["<serverName>"], "updatedAt": 0 } } }`），
   与补丁文件一样先备份 `.bak` 再原子落盘。可用插件行配置项 `workspaceStore` 改路径；
-  版本 1 的旧文件按缺少 `projects` 读取，下一次写入升到版本 2。
+  版本 1、2 的旧文件按缺少的字段读取，下一次写入升到版本 3。会话记录最多保留最近修改的
+  500 条。
 
 行为与限制：
 
@@ -80,6 +83,34 @@ DSH 的配置行是进程级的，没有「进入某个目录自动开关 MCP」
 - 服务器启动失败只记录日志，不阻断会话创建；该会话其余服务器照常挂载。
 - 修改插件的行配置（`workspaceStore` / `workspaceSubagents`）需要重载该插件行，
   通常重启 DSH。
+
+## 按对话启停 MCP
+
+输入框下方的信息条新增 `MCP · 已启用/总数` 控件。点击展开面板，逐台列出当前对话可见的
+MCP 服务器，每台一个开关：
+
+- **停用**：对当前对话隐藏该服务器的工具。全局加载的服务器通过会话作用域的
+  `tools.restrict` 隐藏，模型看不到也调用不了；按工作区规则或 `.dsh/mcp.json` 挂进这个
+  会话的服务器则直接卸载，进程随之停止。服务器不会因为某个对话停用而全局重启，其它对话
+  不受影响。
+- **启用**：恢复该服务器的工具；会话级挂载的服务器会重新启动。
+- **子会话**：子 agent 跟随其根对话的开关；在子会话视图里操作等价于操作根对话。
+- **跟随工作区**：对话没有自己的选择时，面板显示并跟随工作区的设置（见下节）；一旦在
+  对话里拨动任何开关，这个对话就拥有自己的选择，面板底部出现「恢复默认设置」。
+- **来源**：全局（mcp-client 行）、MCP 管理器（`@deepseek-ai/dsh-mcp-manager` 管理的服务器）、
+  工作区、项目文件；标为「未纳管」的命名空间由其它插件或预设挂载到本对话，插件无法停用，
+  只显示不可用的开关。
+- **生效时机**：立即作用于该对话所有正在运行的 agent（含子 agent）；工具注册表变化
+  （服务器连接、重连、按需加载工具）时自动重新应用。
+
+## 工作区 MCP 设置
+
+工作区行的「…」菜单新增「MCP 设置」，打开对话框逐台开关该工作区的 MCP 服务器：
+
+- 这是该工作区**对话的默认设置**：没有自己选择的对话（包括已经在运行的）立即跟随。
+- 对话一旦有自己的选择，就不再受工作区设置影响，直到点「恢复默认设置」。
+- 列表包含全局加载的服务器、MCP 管理器管理的服务器、路径规则命中该工作区的服务器，
+  以及该工作区已信任的 `.dsh/mcp.json` 条目。
 
 ## 工作区自带的 `.dsh/mcp.json`
 
@@ -237,16 +268,18 @@ pnpm smoke:client  # 真实 client 产物，走 __ModuleLoader__ 载入（需先
 ## 结构
 
 - `src/index.ts` — Host 半边：`/dsh-mcp-setting/api/*` 路由（webServer），文件读写与校验。
-- `src/workspaces.ts` — 纯函数：工作区路径归一化/匹配、规则与信任记录文档的解析与序列化、模式推导。
+- `src/workspaces.ts` — 纯函数：工作区路径归一化/匹配、规则与信任记录文档的解析与序列化、模式推导、工作区与会话的 MCP 选择记录。
 - `src/project-config.ts` — 纯函数：`.dsh/mcp.json` 的解析与逐条校验（stdio / http）。
 - `src/runtime.ts` — 会话级挂载：监听 `agent/created`，按工作目录匹配规则并读取受信任的
-  工作区配置，为该会话创建作用域挂载 mcp-client，会话销毁时释放（`agent/disposed`）。
+  工作区配置，为该会话创建作用域挂载 mcp-client（每台服务器一个 fiber，可单独卸载/重挂），
+  会话销毁时释放（`agent/disposed`）。
+- `src/toggles.ts` — 对话开关：按会话的有效选择隐藏全局工具（`tools.restrict`）、卸载/重挂
+  会话级挂载，并随 `tools/change` 重新应用。
 - `src/patch-editor.ts` — 纯函数：patch 文档的增删改查与配置校验（可单测）。
 - `src/status.ts` — 由 loader fiber 与工具注册表推断每行的实时状态。
 - `src/client/` — Client 半边：`settings.section` 槽位（MCP 服务器页）、
-  `conversation.composer.dock` 槽位（会话信息条计数与详情小窗）、fetch 传输、React 组件（zh/en）。
-- `src/client/` — Client 半边：`settings.section` 槽位注册、fetch 传输、
-  React 设置页（zh/en）。
+  `conversation.composer.dock` 槽位（对话开关面板）、工作区菜单项（`ctx.contextMenus`）
+  与 `shell.overlay` 对话框、fetch 传输、React 组件（zh/en）。
 - `tests/` — 单元测试（纯逻辑与契约，不导入插件主体）。
 - `scripts/` — 冒烟脚本：`smoke-host.spec.ts` 用桩上下文跑真实 Host 半边，
   `smoke-client.mjs` 在 Node 中执行构建后的 client 产物。

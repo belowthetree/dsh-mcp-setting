@@ -1,9 +1,6 @@
-/* Composer-dock entry: the MCP chip and its anchored inventory panel. The chip
-   skin comes from the shared Pill primitive; only the anchor sizing, the panel
-   surface, and the row layout live here. */
+/* Composer-dock entry: the MCP pill and its switch panel. The pill mirrors the
+   host's composer stat pills; the panel is a portaled menu surface. */
 
-/* Entry root and panel anchor: shrink-wraps its chip so the placement clamp
-   measures the chip, and keeps the dock's compact reading size. */
 .anchor {
   display: inline-flex;
   min-width: 0;
@@ -11,9 +8,66 @@
   line-height: calc(20px + var(--dsh-content-font-delta-secondary, 0px));
 }
 
+.pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  box-sizing: border-box;
+  max-width: 100%;
+  padding: 1px 8px;
+  border: none;
+  border-radius: var(--dsw-radius-sm, 6px);
+  background: transparent;
+  color: var(--dsw-alias-label-tertiary, var(--dsw-alias-label-secondary, rgba(128, 128, 128, 0.9)));
+  font: inherit;
+  font-variant-numeric: tabular-nums;
+  line-height: inherit;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.pill svg {
+  width: 14px;
+  height: 14px;
+  flex: none;
+}
+
+.pill[aria-expanded='true'] {
+  background: var(--dsw-alias-interactive-bg-hover, rgba(128, 128, 128, 0.12));
+  color: var(--dsw-alias-label-secondary, rgba(128, 128, 128, 0.9));
+}
+
+/* The inventory could not be read: the pill stays, in the error color, so the
+   failure is visible instead of looking like a conversation without MCP. */
+.pill[data-failed='true'] {
+  color: var(--dsw-alias-state-error-primary, #e5484d);
+}
+
+@media (hover: hover) {
+  .pill:hover {
+    background: var(--dsw-alias-interactive-bg-hover, rgba(128, 128, 128, 0.12));
+    color: var(--dsw-alias-label-secondary, rgba(128, 128, 128, 0.9));
+  }
+
+  .pill[data-failed='true']:hover {
+    color: var(--dsw-alias-state-error-primary, #e5484d);
+  }
+}
+
+.pill:focus-visible {
+  outline: 2px solid var(--dsw-alias-brand-primary, #4f8cff);
+  outline-offset: 1px;
+}
+
+.label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 /* Portal surface: fixed in the viewport, left/top supplied inline from the
-   anchored-position clamp so the panel keeps its viewport margin instead of
-   hanging off the chip and clipping at the window edge. The theme-owned menu
+   anchored placement so the panel keeps its viewport margin instead of
+   hanging off the pill and clipping at the window edge. The theme-owned menu
    fill is translucent, so the panel carries the menu material's backdrop
    filter as well; without it the transcript stays legible through the panel. */
 .panel {
@@ -21,16 +75,19 @@
   z-index: 1100;
   box-sizing: border-box;
   width: max-content;
-  min-width: min(280px, calc(100vw - 24px));
+  min-width: min(300px, calc(100vw - 24px));
   max-width: min(440px, calc(100vw - 24px));
-  max-height: 60vh;
+  max-height: calc(100dvh - 12px - max(12px, var(--dsh-frame-overlay-top, 12px)));
+  overflow-x: hidden;
   overflow-y: auto;
+  --dsh-scrollbar-thumb: var(--dsw-alias-scrollbar-bg-l2, rgba(128, 128, 128, 0.35));
+  --dsh-scrollbar-thumb-hover: var(--dsw-alias-scrollbar-hover-l2, rgba(128, 128, 128, 0.55));
   padding: 16px;
   border: 0;
   border-radius: var(--dsw-radius-lg, 12px);
-  background: var(--dsw-specific-menu, #ffffff);
+  background: var(--dsw-specific-menu, var(--dsw-alias-bg-overlay, #ffffff));
   backdrop-filter: var(--dsw-menu-backdrop-filter, blur(40px) saturate(150%));
-  --dsw-elevation-stroke-color: var(--dsw-alias-border-l1);
+  --dsw-elevation-stroke-color: var(--dsw-alias-border-l1, rgba(128, 128, 128, 0.2));
   box-shadow: var(--dsw-elevation-prominent, 0 8px 24px rgba(0, 0, 0, 0.18));
   color: var(--dsw-alias-label-secondary, rgba(128, 128, 128, 0.9));
   font-size: 12px;
@@ -38,9 +95,16 @@
   cursor: default;
 }
 
-/* Panel heading: the section name left, the Session's working directory right. */
+/* The panel takes focus when it opens so the keyboard reaches its switches
+   without tabbing through the whole page; the heading already names it. */
+.panel:focus {
+  outline: none;
+}
+
+/* Panel heading: the section name left, the selection's origin right. */
 .title {
   display: flex;
+  align-items: center;
   justify-content: space-between;
   gap: 16px;
   margin-bottom: 8px;
@@ -49,34 +113,54 @@
 }
 
 .titleLabel {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   min-width: 0;
 }
 
+.titleLabel svg {
+  width: 14px;
+  height: 14px;
+  flex: none;
+}
+
 .titleValue {
-  font-family: ui-monospace, monospace;
   font-size: 11px;
-  max-width: 45%;
+  font-weight: 400;
+  color: var(--dsw-alias-label-secondary, rgba(128, 128, 128, 0.9));
+  white-space: nowrap;
+}
+
+/* Which workspace the conversation belongs to, and whether a subagent view
+   edits its root conversation. */
+.subtitle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 2px;
+  font-size: 11px;
+  color: var(--dsw-alias-label-secondary, rgba(128, 128, 128, 0.9));
+}
+
+.workspace {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  opacity: 0.7;
+  font-family: ui-monospace, monospace;
 }
 
 /* Rule under the heading, above the rows. */
 .titleRule {
-  margin-bottom: 10px;
+  margin-bottom: 12px;
   border-top: 0.5px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.25));
 }
 
 .error {
   margin: 0 0 8px;
-  color: var(--dsw-danger, #e5484d);
+  color: var(--dsw-alias-state-error-primary, #e5484d);
   overflow-wrap: anywhere;
-}
-
-.empty {
-  margin: 0;
-  color: var(--dsw-alias-label-tertiary, rgba(128, 128, 128, 0.8));
 }
 
 .rows {
@@ -85,13 +169,13 @@
   padding: 0;
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 12px;
 }
 
 .row {
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 3px;
   min-width: 0;
 }
 
@@ -99,37 +183,50 @@
   display: flex;
   align-items: center;
   gap: 8px;
-  flex-wrap: wrap;
+}
+
+/* The switch closes the row, so it always sits at the right edge. */
+.rowHead > :last-child {
+  margin-left: auto;
 }
 
 .rowName {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   color: var(--dsw-alias-label-primary, #1f1f1f);
   font-weight: 500;
+}
+
+.row[data-enabled='false'] .rowName {
+  color: var(--dsw-alias-label-secondary, rgba(128, 128, 128, 0.9));
 }
 
 /* Source badge: which mechanism put the server in this Session. */
 .rowSource {
   padding: 1px 6px;
   border-radius: 999px;
-  background: var(--dsw-border, rgba(128, 128, 128, 0.2));
+  background: var(--dsw-alias-border-l1, rgba(128, 128, 128, 0.2));
   font-size: 11px;
   white-space: nowrap;
+}
+
+.rowMeta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--dsw-alias-label-secondary, rgba(128, 128, 128, 0.9));
+}
+
+.row[data-enabled='false'] .rowState {
+  color: var(--dsw-alias-state-idle-primary, rgba(128, 128, 128, 0.9));
 }
 
 /* Transport reading (`stdio` / `streamable-http`): wire vocabulary, kept verbatim. */
 .rowTransport {
-  color: var(--dsw-alias-label-tertiary, rgba(128, 128, 128, 0.8));
   font-family: ui-monospace, monospace;
   font-size: 11px;
-  white-space: nowrap;
-}
-
-.rowState {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  margin-left: auto;
-  color: var(--dsw-alias-label-tertiary, rgba(128, 128, 128, 0.8));
   white-space: nowrap;
 }
 
@@ -138,4 +235,39 @@
   font-size: 11px;
   opacity: 0.75;
   overflow-wrap: anywhere;
+}
+
+.rowNote {
+  margin: 0;
+  font-size: 11px;
+  color: var(--dsw-alias-state-warn-primary, #f5a524);
+}
+
+.footer {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 14px;
+  padding-top: 10px;
+  border-top: 0.5px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.25));
+}
+
+.reset {
+  font: inherit;
+  font-size: 12px;
+  padding: 4px 10px;
+  border: 1px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.25));
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}
+
+.reset:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.reset:focus-visible {
+  outline: 2px solid var(--dsw-alias-brand-primary, #4f8cff);
+  outline-offset: 1px;
 }

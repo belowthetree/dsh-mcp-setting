@@ -96,6 +96,19 @@ export type McpSessionServerSource =
   | 'workspace'
   /** A `.dsh/mcp.json` entry of this Session's trusted workspace. */
   | 'project'
+  /** A server the MCP manager mounts process-wide. */
+  | 'manager'
+  /** An MCP tool namespace this plugin does not manage (session-scoped, foreign). */
+  | 'other'
+
+/** Which level decided a server's on/off state. */
+export type McpToggleOrigin =
+  /** The conversation carries its own selection. */
+  | 'session'
+  /** The conversation follows its workspace's selection. */
+  | 'workspace'
+  /** Neither level stores a selection: every server is on. */
+  | 'default'
 
 /** One MCP server visible to a Session, as the composer dock lists it. */
 export interface McpSessionServerView {
@@ -111,6 +124,10 @@ export interface McpSessionServerView {
   toolCount: number
   /** Whether this Session owns a scoped mount (workspace rule or project file). */
   mounted: boolean
+  /** Whether this conversation may use the server right now. */
+  enabled: boolean
+  /** Whether the conversation switch can turn this server off. */
+  controllable: boolean
 }
 
 /** GET /dsh-mcp-setting/api/sessions/:id/mcp success payload. */
@@ -118,12 +135,64 @@ export interface McpSessionResponse {
   ok: true
   /** Session the inventory was computed for. */
   sessionId: string
+  /** Conversation the switches belong to: the root of a subagent tree. */
+  rootSessionId: string
   /** The Session's effective working directory, or null when no live agent owns it. */
   cwd: string | null
   /** Whether `.dsh/mcp.json` detection is on; a trusted workspace may add servers. */
   projectsEnabled: boolean
-  /** Servers visible to the Session, globals first, then workspace, then project. */
+  /** Workspace that owns the conversation, or null when the registry knows none. */
+  workspacePath: string | null
+  /** Whether the conversation carries its own selection. */
+  overridden: boolean
+  /** Which level decided the listed switches. */
+  origin: McpToggleOrigin
+  /** Servers visible to the Session, globals first, then manager, workspace, project. */
   servers: McpSessionServerView[]
+}
+
+/** Body of `PUT /dsh-mcp-setting/api/sessions/:id/mcp`. */
+export type McpSessionToggleRequest =
+  /** Turn one server on or off for the conversation. */
+  | { serverName: string; enabled: boolean }
+  /** Drop the conversation's own selection and follow its workspace again. */
+  | { reset: true }
+
+/** One server a workspace's conversations may use. */
+export interface McpWorkspaceServerView {
+  /** Server name; also the tool namespace (`mcp__<serverName>__*`). */
+  serverName: string
+  /** Which mechanism provides the server. */
+  source: Exclude<McpSessionServerSource, 'other'>
+  /** Stored transport, or null when the declaration is not readable here. */
+  transport: McpTransport | null
+  /** Command line (stdio) or URL (http) summary. */
+  summary: string
+  /** Tools currently registered under the server's namespace, process-wide. */
+  toolCount: number
+  /** Whether the workspace's conversations may use the server by default. */
+  enabled: boolean
+}
+
+/** GET and PUT /dsh-mcp-setting/api/workspaces/mcp success payload. */
+export interface McpWorkspaceResponse {
+  ok: true
+  /** Canonical workspace directory the selection applies to. */
+  path: string
+  /** Whether the workspace stores a selection of its own. */
+  configured: boolean
+  /** Servers the workspace's conversations may use. */
+  servers: McpWorkspaceServerView[]
+}
+
+/** Body of `PUT /dsh-mcp-setting/api/workspaces/mcp`. */
+export interface McpWorkspaceToggleRequest {
+  /** Workspace directory (absolute; canonicalized by the Host). */
+  path: string
+  /** Server to turn on or off for the workspace's conversations. */
+  serverName: string
+  /** Next state. */
+  enabled: boolean
 }
 
 /**
@@ -233,4 +302,9 @@ export interface McpErrorResponse {
 }
 
 /** Union of every API response body. */
-export type McpApiResponse = McpServersResponse | McpSessionResponse | McpRestartResponse | McpErrorResponse
+export type McpApiResponse =
+  | McpServersResponse
+  | McpSessionResponse
+  | McpWorkspaceResponse
+  | McpRestartResponse
+  | McpErrorResponse

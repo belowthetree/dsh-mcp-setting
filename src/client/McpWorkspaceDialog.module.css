@@ -1,0 +1,229 @@
+/* Frame-wide overlay entry: the workspace MCP dialog. The overlay layer is
+   click-through, so the backdrop opts back into pointer events. */
+
+.backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 1200;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: rgba(0, 0, 0, 0.4);
+  pointer-events: auto;
+}
+
+.dialog {
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  width: min(480px, 100%);
+  max-height: min(70vh, 640px);
+  padding: 20px;
+  border: 1px solid var(--dsw-alias-border-l1, rgba(128, 128, 128, 0.2));
+  border-radius: var(--dsw-radius-lg, 12px);
+  background: var(--dsw-alias-bg-overlay, var(--dsw-specific-menu, #ffffff));
+  box-shadow: var(--dsw-elevation-prominent, 0 8px 24px rgba(0, 0, 0, 0.18));
+  color: var(--dsw-alias-label-secondary, rgba(128, 128, 128, 0.9));
+  font-size: 13px;
+  line-height: 20px;
+}
+
+.dialog:focus-visible {
+  outline: none;
+}
+
+.header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.headings {
+  min-width: 0;
+}
+
+.title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  color: var(--dsw-alias-label-primary, #1f1f1f);
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.title svg {
+  width: 16px;
+  height: 16px;
+  flex: none;
+}
+
+.subtitle {
+  margin: 2px 0 0;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.close {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}
+
+.close:hover {
+  background: var(--dsw-alias-interactive-bg-hover, rgba(128, 128, 128, 0.12));
+}
+
+.close:focus-visible {
+  outline: 2px solid var(--dsw-alias-brand-primary, #4f8cff);
+  outline-offset: 1px;
+}
+
+.desc {
+  margin: 10px 0 0;
+  font-size: 12px;
+}
+
+.state {
+  margin: 6px 0 0;
+  font-size: 12px;
+  color: var(--dsw-alias-label-primary, #1f1f1f);
+}
+
+.error {
+  margin: 8px 0 0;
+  font-size: 12px;
+  color: var(--dsw-alias-state-error-primary, #e5484d);
+  overflow-wrap: anywhere;
+}
+
+.body {
+  min-height: 0;
+  margin-top: 12px;
+  overflow-y: auto;
+}
+
+.empty {
+  margin: 0;
+  font-size: 12px;
+  color: var(--dsw-alias-label-secondary, rgba(128, 128, 128, 0.9));
+}
+
+.rows {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.row {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.rowHead {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+/* The switch closes the row, so it always sits at the right edge. */
+.rowHead > :last-child {
+  margin-left: auto;
+}
+
+.rowName {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--dsw-alias-label-primary, #1f1f1f);
+  font-weight: 500;
+}
+
+.row[data-enabled='false'] .rowName {
+  color: var(--dsw-alias-label-secondary, rgba(128, 128, 128, 0.9));
+}
+
+.rowSource {
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--dsw-alias-border-l1, rgba(128, 128, 128, 0.2));
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.rowMeta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.rowTransport {
+  font-family: ui-monospace, monospace;
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.rowSummary {
+  font-family: ui-monospace, monospace;
+  font-size: 11px;
+  opacity: 0.75;
+  overflow-wrap: anywhere;
+}
+
+.path {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  font-family: ui-monospace, monospace;
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+
+.footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 0.5px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.25));
+}
+
+.done {
+  flex: none;
+  font: inherit;
+  font-size: 13px;
+  padding: 5px 16px;
+  border: 1px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.25));
+  border-radius: 6px;
+  background: transparent;
+  color: var(--dsw-alias-label-primary, #1f1f1f);
+  cursor: pointer;
+}
+
+.done:hover {
+  background: var(--dsw-alias-interactive-bg-hover, rgba(128, 128, 128, 0.12));
+}
+
+.done:focus-visible {
+  outline: 2px solid var(--dsw-alias-brand-primary, #4f8cff);
+  outline-offset: 1px;
+}

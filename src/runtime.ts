@@ -10,6 +10,10 @@
  * scope minted for that Agent (`@deepseek-ai/dsh-scope`), so the servers' tools
  * exist only for that Session and are unloaded with it.
  *
+ * Every planned server is mounted on its own fiber, so one server can be
+ * unmounted (and mounted again) while the others keep running: that is how a
+ * conversation's MCP switch turns a workspace-scoped server off and on.
+ *
  * Failure containment: a rules read, config read, import, or server start
  * failure is reported through `warn` and never rejects Agent creation. A
  * Session whose servers all fail keeps running without them.
@@ -60,6 +64,12 @@ export interface WorkspaceRuntimeOptions {
   includeSubagents?: boolean
   /** Fold case when matching paths; omitted follows the host platform. */
   caseInsensitive?: boolean
+  /**
+   * Server names the conversation switched off. Planned servers in this list
+   * stay unmounted until {@link WorkspaceRuntime.setServerMounted} turns them
+   * on; a read failure mounts everything (reported through `warn`).
+   */
+  disabled?: (agent: Agent) => Promise<readonly string[]>
   /** Test seam: how the mcp-client module is imported. */
   loadMcpClient?: () => Promise<McpClientModule>
   /** Test seam: how an Agent scope is minted. */
@@ -82,6 +92,22 @@ export interface WorkspaceRuntime {
    */
   mountedServers(agent: Agent): readonly string[]
   /**
+   * Server names the runtime planned for one Agent, mounted or held back by
+   * the conversation's switches.
+   * @param agent - the Session's Agent.
+   * @returns the planned server names, in plan order.
+   */
+  plannedServers(agent: Agent): readonly string[]
+  /**
+   * Mount or unmount one planned server for one Agent, leaving the Agent's
+   * other servers alone.
+   * @param agent - the Session's Agent.
+   * @param serverName - a name from {@link WorkspaceRuntime.plannedServers}.
+   * @param mounted - the wanted state.
+   * @returns whether the server ended in the wanted state.
+   */
+  setServerMounted(agent: Agent, serverName: string, mounted: boolean): Promise<boolean>
+  /**
    * Mount matching servers into Agents that already exist. A reload disposes
    * the earlier instance together with its mounts while the Sessions stay
    * open; this restores them instead of waiting for each Session's next Agent.
@@ -92,13 +118,22 @@ export interface WorkspaceRuntime {
   dispose(): Promise<void>
 }
 
-/** One Agent's live mount. */
+/** One server mounted in an Agent's scope. */
+interface MountedServer {
+  /** The mcp-client fiber; disposing it stops that server alone. */
+  fiber: { dispose: () => Promise<void> }
+  /** Row id when the server came from a workspace rule (the page counts it). */
+  ruleId: string | undefined
+}
+
+/** One Agent's plan and its live mounts. */
 interface MountRecord {
-  scope: Scope
-  /** Row ids of the workspace rules this mount serves (the page counts them). */
-  ruleIds: string[]
-  /** Every server name mounted in the Agent's scope, rules and workspace files. */
-  serverNames: string[]
+  /** Every server the Agent's directory resolved to, in mount order. */
+  plan: PlannedServer[]
+  /** The Agent's scope; created on the first mount, released with the last. */
+  scope: Scope | undefined
+  /** Mounted servers by server name. */
+  servers: Map<string, MountedServer>
 }
 
 /** One server the runtime decided to mount, with its provenance. */
@@ -171,13 +206,44 @@ export function createWorkspaceRuntime(ctx: Context, options: WorkspaceRuntimeOp
     else usage.set(serverId, next)
   }
 
+  /** Mount one planned server into its Agent's scope. */
+  async function mountOne(agent: Agent, record: MountRecord, server: PlannedServer): Promise<void> {
+    if (record.servers.has(server.serverName)) return
+    if (record.scope === undefined) record.scope = (await loadCreateScope())(ctx, agent)
+    const module = await loadClient()
+    const fiber = await record.scope.ctx.plugin(module, module.Config(server.config as Parameters<McpClientModule['Config']>[0]))
+    record.servers.set(server.serverName, { fiber, ruleId: server.ruleId })
+    if (server.ruleId !== undefined) track(server.ruleId, 1)
+  }
+
+  /** Unmount one server from its Agent's scope, releasing an empty scope. */
+  async function unmountOne(record: MountRecord, serverName: string): Promise<void> {
+    const mounted = record.servers.get(serverName)
+    if (mounted === undefined) return
+    record.servers.delete(serverName)
+    if (mounted.ruleId !== undefined) track(mounted.ruleId, -1)
+    try {
+      await mounted.fiber.dispose()
+    } catch (error) {
+      warn(error)
+    }
+    if (record.servers.size === 0 && record.scope !== undefined) {
+      const scope = record.scope
+      record.scope = undefined
+      await scope.dispose()
+    }
+  }
+
   /** Release one Agent's mounts and its server counts. */
   async function closeAgent(agent: Agent): Promise<void> {
     const record = mounts.get(agent)
     if (record === undefined) return
     mounts.delete(agent)
-    for (const serverId of record.ruleIds) track(serverId, -1)
-    await record.scope.dispose()
+    for (const mounted of record.servers.values()) {
+      if (mounted.ruleId !== undefined) track(mounted.ruleId, -1)
+    }
+    record.servers.clear()
+    if (record.scope !== undefined) await record.scope.dispose()
   }
 
   /**
@@ -239,8 +305,8 @@ export function createWorkspaceRuntime(ctx: Context, options: WorkspaceRuntimeOp
   }
 
   /**
-   * Mount every server planned for one Agent. Every failure path returns
-   * instead of throwing, because the caller runs inside Agent creation.
+   * Plan and mount every server one Agent should get. Every failure path
+   * returns instead of throwing, because the caller runs inside Agent creation.
    * @param agent - the newly created or resumed Agent.
    * @param signal - creation cancellation; an aborted signal mounts nothing.
    */
@@ -255,45 +321,32 @@ export function createWorkspaceRuntime(ctx: Context, options: WorkspaceRuntimeOp
     if (cwd === undefined) return
     const plan = await planFor(cwd)
     if (plan.length === 0 || aborted()) return
-    let scope: Scope
+    let blocked = new Set<string>()
     try {
-      scope = (await loadCreateScope())(ctx, agent)
+      blocked = new Set(await options.disabled?.(agent) ?? [])
     } catch (error) {
       warn(error)
-      return
     }
-    let module: McpClientModule
-    try {
-      module = await loadClient()
-    } catch (error) {
-      warn(error)
-      await scope.dispose()
-      return
-    }
-    const mountedRuleIds: string[] = []
-    const mountedNames: string[] = []
-    let mountedCount = 0
+    const record: MountRecord = { plan, scope: undefined, servers: new Map() }
+    mounts.set(agent, record)
     for (const server of plan) {
       if (aborted()) break
+      // A server the conversation switched off stays unmounted; its switch
+      // mounts it later through setServerMounted.
+      if (blocked.has(server.serverName)) continue
       try {
-        await scope.ctx.plugin(module, module.Config(server.config as Parameters<McpClientModule['Config']>[0]))
-        mountedCount += 1
-        mountedNames.push(server.serverName)
-        if (server.ruleId !== undefined) mountedRuleIds.push(server.ruleId)
+        await mountOne(agent, record, server)
       } catch (error) {
         // One server that fails to start must not take the Session's other
         // servers (or the Session itself) down with it.
         warn(error)
       }
     }
-    if (mountedCount === 0 || aborted()) {
-      // Nothing mounted at all, or the creation was cancelled while the last
-      // server was starting: release the scope instead of owning a dead one.
-      await scope.dispose()
-      return
+    if (aborted()) {
+      // The creation was cancelled while the last server was starting: release
+      // what mounted instead of owning a half-built scope.
+      await closeAgent(agent)
     }
-    mounts.set(agent, { scope, ruleIds: mountedRuleIds, serverNames: mountedNames })
-    for (const serverId of mountedRuleIds) track(serverId, 1)
   }
 
   ctx.on('agent/created', async ({ agent, signal }): Promise<undefined> => {
@@ -326,27 +379,47 @@ export function createWorkspaceRuntime(ctx: Context, options: WorkspaceRuntimeOp
     let mounted = 0
     for (const agent of agents) {
       if (mounts.has(agent)) continue
-      const size = mounts.size
       try {
         await mountAgent(agent, undefined)
       } catch (error) {
         warn(error)
         continue
       }
-      if (mounts.size > size) mounted += 1
+      if ((mounts.get(agent)?.servers.size ?? 0) > 0) mounted += 1
     }
     return mounted
   }
 
   return {
     sessionsUsing: (serverId: string): number => usage.get(serverId) ?? 0,
-    mountedServers: (agent: Agent): readonly string[] => mounts.get(agent)?.serverNames ?? [],
+    mountedServers: (agent: Agent): readonly string[] => [...mounts.get(agent)?.servers.keys() ?? []],
+    plannedServers: (agent: Agent): readonly string[] => mounts.get(agent)?.plan.map(server => server.serverName) ?? [],
+    async setServerMounted(agent: Agent, serverName: string, mounted: boolean): Promise<boolean> {
+      const record = mounts.get(agent)
+      if (record === undefined) return false
+      if (!mounted) {
+        await unmountOne(record, serverName)
+        return true
+      }
+      if (record.servers.has(serverName)) return true
+      const planned = record.plan.find(server => server.serverName === serverName)
+      if (planned === undefined) return false
+      try {
+        await mountOne(agent, record, planned)
+        return true
+      } catch (error) {
+        warn(error)
+        return false
+      }
+    },
     reconcile,
     async dispose(): Promise<void> {
       const records = [...mounts.values()]
       mounts.clear()
       usage.clear()
       for (const record of records) {
+        record.servers.clear()
+        if (record.scope === undefined) continue
         try {
           await record.scope.dispose()
         } catch (error) {

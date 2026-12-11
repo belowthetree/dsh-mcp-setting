@@ -41,11 +41,16 @@ import type {
   McpServerScope,
   McpServersResponse,
   McpSessionResponse,
+  McpSessionServerSource,
   McpSessionServerView,
   McpServerView,
+  McpToggleOrigin,
   McpTransport,
+  McpWorkspaceResponse,
+  McpWorkspaceServerView,
 } from './types.ts'
 import { createWorkspaceRuntime, workingDirectoryOf, type ProjectMount } from './runtime.ts'
+import { createToggleManager, serverNameOfTool, toolPrefix } from './toggles.ts'
 import {
   PROJECT_CONFIG_DIR,
   PROJECT_CONFIG_FILENAME,
@@ -67,20 +72,26 @@ import {
   setRowConfig,
   setRowDisabled,
 } from './patch-editor.ts'
-import { inferServerStatus, type LoaderEntryProbe } from './status.ts'
+import { inferServerStatus } from './status.ts'
 import {
+  SERVER_NAME_PATTERN,
   WORKSPACE_RULES_FILENAME,
   emptyRules,
   matchServerIds,
   modeOf,
   normalizePath,
   normalizePatterns,
+  normalizeServerNames,
   parseRulesDocument,
   patternsOf,
   projectRecord,
   serializeRulesDocument,
+  sessionMcpOf,
   withProject,
   withRule,
+  withSessionMcp,
+  withWorkspaceMcp,
+  workspaceMcpOf,
   type WorkspaceRulesDocument,
 } from './workspaces.ts'
 
@@ -112,10 +123,14 @@ export const Config: z<Config> = z.object({
 
 /** Name of the patch file inside the home and inside every profile directory. */
 const PATCH_FILENAME = 'cordis.patch.yml'
+/** Package name of the MCP manager row whose configured servers the lists include. */
+const MCP_MANAGER_NAME = '@deepseek-ai/dsh-mcp-manager'
 /** Windows compares paths case-insensitively; every other platform does not. */
 const CASE_INSENSITIVE_PATHS = process.platform === 'win32'
 /** Request-body size cap: a settings form never approaches 1 MiB. */
 const MAX_BODY_BYTES = 1_000_000
+/** How long one rules read serves a burst of switch applies. */
+const RULES_MEMO_MS = 300
 
 /** One patch file the plugin manages. */
 interface PatchTarget {
@@ -238,6 +253,8 @@ export function apply(ctx: Context, config: Config): void {
   const trustedWorkspaces = new Set((config.trustedWorkspaces ?? []).map(entry => normalizePath(entry)))
   /** Serialized write chain: every file mutation waits for the previous one. */
   let writeChain: Promise<void> = Promise.resolve()
+  /** Rules snapshot shared by one burst of switch applies; dropped by every write. */
+  let rulesMemo: { at: number; rules: Promise<WorkspaceRulesDocument> } | undefined
 
   /**
    * Run one file mutation after every earlier mutation settled. A failed
@@ -337,6 +354,7 @@ export function apply(ctx: Context, config: Config): void {
 
   /** Persist the workspace rules with the same backup + atomic-rename contract. */
   async function writeRules(document: WorkspaceRulesDocument): Promise<void> {
+    rulesMemo = undefined
     await writeAtomic(rulesFile, serializeRulesDocument(document))
   }
 
@@ -578,9 +596,33 @@ export function apply(ctx: Context, config: Config): void {
     return config['transport'] === 'stdio' || config['transport'] === 'streamable-http' ? config['transport'] : null
   }
 
-  /** Whether one server name has a tool registered in the Agent's own scope. */
+  /** Structural tools surface: the registry's visible definitions and schemas. */
+  interface ToolsServiceProbe {
+    definitions?: (scope?: unknown) => Array<{ name?: unknown }>
+    schemas?: (scope?: unknown) => Array<{ name?: unknown }>
+  }
+
+  /** Structural loader-entry surface (the loader service type is not a dependency). */
+  interface LoaderEntryProbe {
+    /** Loader row id, package name, stored config, and the row's disabled flag. */
+    options?: { id?: string; name?: unknown; config?: unknown; disabled?: unknown }
+    /** Live plugin fiber; undefined when the row never activated (disabled/failed). */
+    fiber?: unknown
+  }
+
+  /** Structural loader surface. */
+  interface LoaderServiceProbe {
+    entries?: () => Iterable<LoaderEntryProbe>
+  }
+
+  /** Whether a value is a plain data object. */
+  function isRecord(value: unknown): value is Record<string, unknown> {
+    return typeof value === 'object' && value !== null && !Array.isArray(value)
+  }
+
+  /** How many of one server's tools a tool-name list holds. */
   function toolCountFor(toolNames: readonly string[], serverName: string): number {
-    const prefix = `mcp__${serverName}__`
+    const prefix = toolPrefix(serverName)
     let count = 0
     for (const name of toolNames) {
       if (name.startsWith(prefix)) count += 1
@@ -589,80 +631,334 @@ export function apply(ctx: Context, config: Config): void {
   }
 
   /**
-   * Tool names visible to one Agent, so the inventory can report how many of a
-   * server's tools this Session actually got. A missing or failing registry
-   * degrades to no counts.
-   * @param agent - the Session's live Agent, when it has one.
-   * @returns the Agent-scoped tool names.
+   * Tool names one view of the registry lists. `definitions` is preferred
+   * (schemas are deep-cloned copies); a missing or failing registry reads as no
+   * tools.
+   * @param scope - the viewing Agent; omitted reads the process-wide view.
+   * @returns the listed tool names.
    */
-  function toolNamesFor(agent: Agent | undefined): string[] {
-    if (agent === undefined) return []
-    const service = getService('tools') as { schemas?: (scope?: unknown) => Array<{ name?: unknown }> } | undefined
+  function readToolNames(scope?: unknown): string[] {
+    const service = getService('tools') as ToolsServiceProbe | undefined
     try {
-      return (service?.schemas?.(agent) ?? [])
-        .map(schema => schema?.name)
-        .filter((name): name is string => typeof name === 'string')
+      const list = service?.definitions?.(scope) ?? service?.schemas?.(scope) ?? []
+      return list.map(entry => entry?.name).filter((name): name is string => typeof name === 'string')
     } catch {
-      // A registry that cannot answer for this Agent leaves the counts at zero.
+      // A registry that cannot answer leaves the counts at zero.
       return []
     }
   }
 
   /**
-   * Every MCP server visible to one Session: process-wide rows, the workspace
-   * rules that match its directory, and its trusted `.dsh/mcp.json`. The
-   * composer dock renders this list.
-   * @param sessionId - the Session identity the dock asked about.
-   * @returns the inventory payload.
+   * Tool names visible to one Agent, so the inventory can report how many of a
+   * server's tools this Session actually got.
+   * @param agent - the Session's live Agent, when it has one.
+   * @returns the Agent-scoped tool names.
    */
-  async function sessionInventory(sessionId: string): Promise<McpSessionResponse> {
-    const agents = getService('agents') as { get?: (id: unknown) => unknown } | undefined
-    const agent = agents?.get?.(sessionId) as Agent | undefined
-    const cwd = agent === undefined ? undefined : workingDirectoryOf(ctx, agent)
-    const rules = await readRulesOrEmpty()
-    const matching = cwd === undefined ? [] : matchServerIds(rules, cwd, CASE_INSENSITIVE_PATHS)
-    const mounted = agent === undefined ? [] : runtime.mountedServers(agent)
-    const toolNames = toolNamesFor(agent)
-    const servers: McpSessionServerView[] = []
-    const claimed = new Set<string>()
+  function toolNamesFor(agent: Agent | undefined): string[] {
+    return agent === undefined ? [] : readToolNames(agent)
+  }
 
-    for (const row of (await runtimeRows()).values()) {
-      const patterns = patternsOf(rules, row.id)
-      const mode = modeOf(row.disabled, patterns)
-      if (mode === 'disabled') continue
-      if (mode === 'workspace' && !matching.includes(row.id)) continue
-      const serverName = typeof row.config['serverName'] === 'string' ? row.config['serverName'] : row.id
-      if (claimed.has(serverName)) continue
-      claimed.add(serverName)
-      servers.push({
-        serverName,
-        source: mode === 'workspace' ? 'workspace' : 'global',
-        transport: configTransport(row.config),
-        summary: configSummary(row.config),
-        toolCount: toolCountFor(toolNames, serverName),
-        mounted: mounted.includes(serverName),
+  /** The live Agent of one Session, when the registry has one. */
+  function agentOf(sessionId: string): Agent | undefined {
+    const agents = getService('agents') as { get?: (id: unknown) => unknown } | undefined
+    return agents?.get?.(sessionId) as Agent | undefined
+  }
+
+  /** Conversation root of every Agent this process created, by Session id. */
+  const sessionRoots = new Map<string, string>()
+
+  /**
+   * The conversation an Agent belongs to: itself, or the root of its subagent
+   * lineage. Only `origin: 'subagent'` Sessions inherit; a fork or a side
+   * conversation records a parent too but is a conversation of its own. The
+   * lineage is followed through live parents, so a nested subagent resolves to
+   * the same root as its parent.
+   * @param agent - the Agent to place.
+   * @returns the root Session id.
+   */
+  function rememberRoot(agent: Agent): string {
+    const id = String(agent.id)
+    let rootId = id
+    let current = agent
+    for (let depth = 0; depth < 64; depth += 1) {
+      const header = current.session.header
+      if (header.origin !== 'subagent' || typeof header.parentSession !== 'string') break
+      const parentId = header.parentSession
+      const known = sessionRoots.get(parentId)
+      rootId = known ?? parentId
+      if (known !== undefined) break
+      const parent = agentOf(parentId)
+      if (parent === undefined) break
+      current = parent
+    }
+    sessionRoots.set(id, rootId)
+    return rootId
+  }
+
+  /** Structural workspace-registry surface. */
+  interface WorkspaceRegistryProbe {
+    list?: () => Array<{ path?: unknown; sessionIds?: readonly unknown[] }>
+    resolveByPath?: (path: string) => Promise<{ path?: unknown } | undefined>
+  }
+
+  /**
+   * The workspace that owns one conversation: the registry entry holding the
+   * Session, else the entry owning the Session's directory.
+   * @param sessionId - the conversation's root Session id.
+   * @param cwd - the Session's working directory, when it has one.
+   * @returns the normalized workspace directory, or undefined when none owns it.
+   */
+  async function workspacePathOf(sessionId: string, cwd: string | undefined): Promise<string | undefined> {
+    const registry = getService('workspaceRegistry') as WorkspaceRegistryProbe | undefined
+    try {
+      for (const workspace of registry?.list?.() ?? []) {
+        if (typeof workspace?.path !== 'string') continue
+        if ((workspace.sessionIds ?? []).some(id => id === sessionId)) return normalizePath(workspace.path)
+      }
+      if (cwd !== undefined && registry?.resolveByPath !== undefined) {
+        const workspace = await registry.resolveByPath(cwd)
+        if (typeof workspace?.path === 'string') return normalizePath(workspace.path)
+      }
+    } catch (error) {
+      logger.warn(error)
+    }
+    return undefined
+  }
+
+  /**
+   * The server names one conversation must not use, and the level that decided
+   * them: its own selection, else its workspace's, else nothing.
+   * @param rules - the rules document.
+   * @param rootSessionId - the conversation's root Session id.
+   * @param workspacePath - the conversation's workspace directory, when known.
+   * @returns the disabled server names and the deciding level.
+   */
+  function effectiveState(
+    rules: WorkspaceRulesDocument,
+    rootSessionId: string,
+    workspacePath: string | undefined,
+  ): { disabled: Set<string>; origin: McpToggleOrigin } {
+    const session = sessionMcpOf(rules, rootSessionId)
+    if (session !== undefined) return { disabled: new Set(session.disabled), origin: 'session' }
+    const workspace = workspacePath === undefined ? undefined : workspaceMcpOf(rules, workspacePath)
+    if (workspace !== undefined) return { disabled: new Set(workspace.disabled), origin: 'workspace' }
+    return { disabled: new Set(), origin: 'default' }
+  }
+
+  /** The rules document, re-read at most every {@link RULES_MEMO_MS}. */
+  function readRulesBrief(): Promise<WorkspaceRulesDocument> {
+    const now = Date.now()
+    if (rulesMemo === undefined || now - rulesMemo.at > RULES_MEMO_MS) {
+      rulesMemo = { at: now, rules: readRulesOrEmpty() }
+    }
+    return rulesMemo.rules
+  }
+
+  /** The server names one conversation switched off. */
+  async function effectiveDisabled(rootSessionId: string): Promise<readonly string[]> {
+    const rules = await readRulesBrief()
+    const agent = agentOf(rootSessionId)
+    const cwd = agent === undefined ? undefined : workingDirectoryOf(ctx, agent)
+    return [...effectiveState(rules, rootSessionId, await workspacePathOf(rootSessionId, cwd)).disabled]
+  }
+
+  /** One MCP server a Session or workspace lists. */
+  interface ServerFacts {
+    serverName: string
+    source: McpSessionServerSource
+    transport: McpTransport | null
+    summary: string
+    /** Whether a conversation switch can turn this server off. */
+    controllable: boolean
+  }
+
+  /** Structural MCP-manager surface. */
+  interface McpManagerProbe {
+    list?: () => Array<{ name?: unknown; configured?: unknown; status?: { state?: unknown; reason?: unknown } }>
+  }
+
+  /** The manager's configured entries, read from its loader row for summaries. */
+  function managerConfigs(): Map<string, Record<string, unknown>> {
+    const configs = new Map<string, Record<string, unknown>>()
+    const loader = getService('loader') as LoaderServiceProbe | undefined
+    for (const entry of loader?.entries?.() ?? []) {
+      if (entry?.options?.name !== MCP_MANAGER_NAME) continue
+      const servers = isRecord(entry.options.config) ? entry.options.config['servers'] : undefined
+      if (!isRecord(servers)) continue
+      for (const [name, config] of Object.entries(servers)) {
+        if (isRecord(config)) configs.set(name, config)
+      }
+    }
+    return configs
+  }
+
+  /**
+   * Every MCP server a directory's conversations can use: the rows the harness
+   * loaded process-wide, the MCP manager's servers, the workspace rules that
+   * match the directory, its trusted `.dsh/mcp.json`, and any other MCP tool
+   * namespace one Agent sees.
+   * @param cwd - the directory workspace-scoped servers are resolved for.
+   * @param agent - the live Agent whose tool view fills in foreign namespaces.
+   * @param planned - server names this plugin's runtime plans for that Agent.
+   * @returns one entry per server name, in listing order.
+   */
+  async function collectServerFacts(
+    cwd: string | undefined,
+    agent: Agent | undefined,
+    planned: readonly string[],
+  ): Promise<ServerFacts[]> {
+    const claimed = new Set<string>()
+    const facts: ServerFacts[] = []
+    const add = (fact: ServerFacts): void => {
+      if (claimed.has(fact.serverName)) return
+      claimed.add(fact.serverName)
+      facts.push(fact)
+    }
+
+    for (const [id, entry] of liveMcpEntries()) {
+      if (entry.options?.disabled === true || entry.fiber === undefined) continue
+      const config = isRecord(entry.options?.config) ? entry.options.config : {}
+      const declared = config['serverName']
+      add({
+        serverName: typeof declared === 'string' && declared.length > 0 ? declared : id,
+        source: 'global',
+        transport: configTransport(config),
+        summary: configSummary(config),
+        controllable: true,
+      })
+    }
+
+    const manager = getService('mcpManager') as McpManagerProbe | undefined
+    let managed: Array<{ name?: unknown; configured?: unknown; status?: { state?: unknown; reason?: unknown } }> = []
+    try {
+      managed = manager?.list?.() ?? []
+    } catch (error) {
+      logger.warn(error)
+    }
+    const managedConfigs = managerConfigs()
+    for (const view of managed) {
+      if (typeof view?.name !== 'string' || view.status?.state === 'disabled') continue
+      // A removed entry lingers only when its cleanup could not be confirmed;
+      // it is no longer a server the user can act on.
+      if (view.configured !== true && view.status?.state === 'failed' && view.status.reason === 'cleanup') continue
+      const config = managedConfigs.get(view.name) ?? {}
+      add({
+        serverName: view.name,
+        source: 'manager',
+        transport: configTransport(config),
+        summary: configSummary(config),
+        controllable: true,
       })
     }
 
     if (cwd !== undefined) {
+      const rules = await readRulesOrEmpty()
+      const matching = matchServerIds(rules, cwd, CASE_INSENSITIVE_PATHS)
+      const owned = new Set(planned)
+      for (const row of (await runtimeRows()).values()) {
+        const patterns = patternsOf(rules, row.id)
+        if (modeOf(row.disabled, patterns) !== 'workspace' || !matching.includes(row.id)) continue
+        const serverName = typeof row.config['serverName'] === 'string' ? row.config['serverName'] : row.id
+        add({
+          serverName,
+          source: 'workspace',
+          transport: configTransport(row.config),
+          summary: configSummary(row.config),
+          controllable: agent === undefined || owned.has(serverName),
+        })
+      }
       const project = await resolveProject(cwd)
       if (project?.trusted === true) {
         for (const server of project.servers) {
-          if (claimed.has(server.serverName)) continue
-          claimed.add(server.serverName)
-          servers.push({
+          add({
             serverName: server.serverName,
             source: 'project',
             transport: configTransport(server.config),
             summary: configSummary(server.config),
-            toolCount: toolCountFor(toolNames, server.serverName),
-            mounted: mounted.includes(server.serverName),
+            controllable: agent === undefined || owned.has(server.serverName),
           })
         }
       }
     }
 
-    return { ok: true, sessionId, cwd: cwd ?? null, projectsEnabled, servers }
+    // A namespace no source above explains: tools another plugin or preset
+    // registered in a scope this plugin cannot restrict.
+    for (const name of toolNamesFor(agent)) {
+      if ([...claimed].some(server => name.startsWith(toolPrefix(server)))) continue
+      const serverName = serverNameOfTool(name)
+      if (serverName === undefined) continue
+      add({ serverName, source: 'other', transport: null, summary: '', controllable: false })
+    }
+    return facts
+  }
+
+  /**
+   * Every MCP server visible to one Session, with the conversation's switches
+   * applied. The composer dock renders this list.
+   * @param sessionId - the Session identity the dock asked about.
+   * @returns the inventory payload.
+   */
+  async function sessionInventory(sessionId: string): Promise<McpSessionResponse> {
+    const agent = agentOf(sessionId)
+    const rootSessionId = agent === undefined ? sessionId : rememberRoot(agent)
+    const cwd = agent === undefined ? undefined : workingDirectoryOf(ctx, agent)
+    const workspacePath = await workspacePathOf(rootSessionId, cwd)
+    const state = effectiveState(await readRulesOrEmpty(), rootSessionId, workspacePath)
+    const toolNames = toolNamesFor(agent)
+    const mounted = agent === undefined ? [] : runtime.mountedServers(agent)
+    const planned = agent === undefined ? [] : runtime.plannedServers(agent)
+    const servers: McpSessionServerView[] = (await collectServerFacts(cwd, agent, planned)).map(fact => ({
+      ...fact,
+      toolCount: toolCountFor(toolNames, fact.serverName),
+      mounted: mounted.includes(fact.serverName),
+      enabled: !state.disabled.has(fact.serverName),
+    }))
+    return {
+      ok: true,
+      sessionId,
+      rootSessionId,
+      cwd: cwd ?? null,
+      projectsEnabled,
+      workspacePath: workspacePath ?? null,
+      overridden: state.origin === 'session',
+      origin: state.origin,
+      servers,
+    }
+  }
+
+  /**
+   * Every MCP server one workspace's conversations may use, with the
+   * workspace's default selection applied.
+   * @param path - the workspace directory (absolute).
+   * @returns the workspace payload.
+   */
+  async function workspaceInventory(path: string): Promise<McpWorkspaceResponse> {
+    const dir = await realDirectory(path)
+    const record = workspaceMcpOf(await readRulesOrEmpty(), dir)
+    const disabled = new Set(record?.disabled ?? [])
+    const toolNames = readToolNames()
+    const servers: McpWorkspaceServerView[] = []
+    for (const fact of await collectServerFacts(dir, undefined, [])) {
+      if (fact.source === 'other') continue
+      servers.push({
+        serverName: fact.serverName,
+        source: fact.source,
+        transport: fact.transport,
+        summary: fact.summary,
+        toolCount: toolCountFor(toolNames, fact.serverName),
+        enabled: !disabled.has(fact.serverName),
+      })
+    }
+    return { ok: true, path: dir, configured: record !== undefined, servers }
+  }
+
+  /** Validate the `serverName` field of a switch request. */
+  function requireServerName(body: Record<string, unknown>): string {
+    const value = body['serverName']
+    if (typeof value !== 'string' || !SERVER_NAME_PATTERN.test(value)) {
+      throw new RouteError(400, 'INVALID_SERVER_NAME', 'serverName 不合法')
+    }
+    return value
   }
 
   /**
@@ -699,31 +995,62 @@ export function apply(ctx: Context, config: Config): void {
     warn: (error: unknown) => { logger.warn(error) },
     ...config.workspaceSubagents === true ? { includeSubagents: true } : {},
     ...projectsEnabled ? { projectServers } : {},
+    disabled: (agent: Agent) => effectiveDisabled(rememberRoot(agent)),
   })
   ctx.effect(() => () => runtime.dispose(), `dsh-mcp-setting: ${rulesFile}`)
-  // A reload disposes the earlier instance together with its mounts while the
-  // Sessions stay open; restoring them here keeps those Sessions working
-  // instead of leaving them without their workspace servers until the next
-  // Agent starts.
-  void runtime.reconcile().catch((error: unknown) => { logger.warn(error) })
 
-  /** Structural loader surface (the loader service type is not a dependency). */
-  interface LoaderServiceProbe {
-    entries?: () => Iterable<LoaderEntryProbe>
-  }
-  /** Structural tools surface: the registry's visible schema list. */
-  interface ToolsServiceProbe {
-    schemas?: () => Array<{ name: string }>
-  }
+  // Per-conversation switches: hide process-wide servers through the Agent
+  // scope's tool restriction, and unmount the plugin's own per-Session mounts.
+  const toggles = createToggleManager({
+    effective: effectiveDisabled,
+    rootOf: rememberRoot,
+    globalTools: () => readToolNames(),
+    agentTools: toolNamesFor,
+    mounts: {
+      planned: (agent: Agent) => runtime.plannedServers(agent),
+      mounted: (agent: Agent) => runtime.mountedServers(agent),
+      set: (agent: Agent, serverName: string, mounted: boolean) => runtime.setServerMounted(agent, serverName, mounted),
+    },
+    warn: (error: unknown) => { logger.warn(error) },
+  })
+  ctx.effect(() => () => { toggles.dispose() }, 'dsh-mcp-setting: conversation switches')
 
-  /**
-   * Snapshot the live facts the status inference reads: every mounted
-   * mcp-client loader entry by row id, and every currently registered tool
-   * name. Both services are core harness fixtures; a missing one degrades the
-   * per-row status to the file-only view. `ctx.get` (not the property proxy)
-   * is used so the probe needs no inject declaration and stays optional.
-   */
-  function collectLiveState(): { entries: Map<string, LoaderEntryProbe>; tools: Set<string> } {
+  // The runtime's own `agent/created` listener is registered first, so a new
+  // Agent has its workspace servers mounted (minus the switched-off ones)
+  // before the switches hide the process-wide tools.
+  ctx.on('agent/created', async ({ agent }): Promise<undefined> => {
+    try {
+      await toggles.attach(agent)
+    } catch (error) {
+      logger.warn(error)
+    }
+    return undefined
+  })
+  ctx.on('agent/disposed', ({ agent }) => {
+    toggles.detach(agent)
+    sessionRoots.delete(String(agent.id))
+  })
+  // `tools/change` is declared by the tool registry package, which is not a
+  // dependency here; the listener takes no arguments and never throws.
+  const onToolsChange = ctx.on as unknown as (name: string, listener: () => void) => () => void
+  ctx.effect(() => onToolsChange('tools/change', () => { toggles.schedule() }), 'dsh-mcp-setting: tools/change')
+
+  // A reload disposes the earlier instance together with its mounts and
+  // restrictions while the Sessions stay open; restoring them here keeps those
+  // Sessions working instead of leaving them without their workspace servers
+  // (or with switched-off tools back in view) until the next Agent starts.
+  void (async () => {
+    try {
+      await runtime.reconcile()
+      const agents = (getService('agents') as { list?: () => readonly Agent[] } | undefined)?.list?.() ?? []
+      await toggles.attachAll(agents)
+    } catch (error) {
+      logger.warn(error)
+    }
+  })()
+
+  /** Every composed mcp-client loader entry by row id. */
+  function liveMcpEntries(): Map<string, LoaderEntryProbe> {
     const entries = new Map<string, LoaderEntryProbe>()
     const loader = getService('loader') as LoaderServiceProbe | undefined
     if (loader?.entries !== undefined) {
@@ -734,16 +1061,18 @@ export function apply(ctx: Context, config: Config): void {
         if (typeof id === 'string') entries.set(id, entry)
       }
     }
-    const tools = new Set<string>()
-    const service = getService('tools') as ToolsServiceProbe | undefined
-    try {
-      for (const schema of service?.schemas?.() ?? []) {
-        if (typeof schema?.name === 'string') tools.add(schema.name)
-      }
-    } catch {
-      // Registry read failed; the status inference falls back to fiber-only.
-    }
-    return { entries, tools }
+    return entries
+  }
+
+  /**
+   * Snapshot the live facts the status inference reads: every mounted
+   * mcp-client loader entry by row id, and every currently registered tool
+   * name. Both services are core harness fixtures; a missing one degrades the
+   * per-row status to the file-only view. `ctx.get` (not the property proxy)
+   * is used so the probe needs no inject declaration and stays optional.
+   */
+  function collectLiveState(): { entries: Map<string, LoaderEntryProbe>; tools: Set<string> } {
+    return { entries: liveMcpEntries(), tools: new Set(readToolNames()) }
   }
 
   /** Every MCP row across all targets, in target order, with its derived mode. */
@@ -933,6 +1262,7 @@ export function apply(ctx: Context, config: Config): void {
       const scopeMatch = rest.match(/^\/servers\/([A-Za-z0-9_-]+)\/scope$/)
       const projectsCollection = rest === '/projects' || rest === '/projects/'
       const sessionMatch = rest.match(/^\/sessions\/([A-Za-z0-9_-]+)\/mcp$/)
+      const workspaceRoute = rest === '/workspaces/mcp'
 
       if (req.method === 'GET' && collection) {
         sendJson(res, 200, await listPayload())
@@ -943,6 +1273,77 @@ export function apply(ctx: Context, config: Config): void {
         // The composer dock polls this while a Session is open, so it stays a
         // read-only projection of the composition plus the live Agent's scope.
         sendJson(res, 200, await sessionInventory(sessionMatch[1] ?? ''))
+        return
+      }
+
+      if (req.method === 'PUT' && sessionMatch !== null) {
+        // One conversation's switches. A subagent view edits its root
+        // conversation, so every Agent of the tree follows the same selection.
+        const sessionId = sessionMatch[1] ?? ''
+        const body = await readJsonBody(req)
+        const agent = agentOf(sessionId)
+        const rootSessionId = agent === undefined ? sessionId : rememberRoot(agent)
+        if (body['reset'] === true) {
+          await enqueue(async () => {
+            const rules = await readRulesForWrite()
+            if (sessionMcpOf(rules, rootSessionId) === undefined) return
+            await writeRules(withSessionMcp(rules, rootSessionId, null, Date.now()))
+          })
+        } else {
+          const serverName = requireServerName(body)
+          const enabled = body['enabled']
+          if (typeof enabled !== 'boolean') {
+            throw new RouteError(400, 'INVALID_FIELD', 'enabled 必须是布尔值')
+          }
+          const cwd = agent === undefined ? undefined : workingDirectoryOf(ctx, agent)
+          const workspacePath = await workspacePathOf(rootSessionId, cwd)
+          await enqueue(async () => {
+            const rules = await readRulesForWrite()
+            // The first switch in a conversation starts from what it currently
+            // sees (its workspace's selection, or everything on).
+            const disabled = effectiveState(rules, rootSessionId, workspacePath).disabled
+            if (enabled) disabled.delete(serverName)
+            else disabled.add(serverName)
+            await writeRules(withSessionMcp(rules, rootSessionId, normalizeServerNames([...disabled]), Date.now()))
+          })
+        }
+        await toggles.refresh()
+        sendJson(res, 200, await sessionInventory(sessionId))
+        return
+      }
+
+      if (workspaceRoute && req.method === 'GET') {
+        const path = new URL(req.url ?? '/', 'http://localhost').searchParams.get('path') ?? ''
+        if (path.length === 0 || !isAbsolute(path)) {
+          throw new RouteError(400, 'INVALID_DIR', 'path 必须是绝对路径')
+        }
+        sendJson(res, 200, await workspaceInventory(path))
+        return
+      }
+
+      if (workspaceRoute && req.method === 'PUT') {
+        // One workspace's default selection: conversations without a selection
+        // of their own follow it, including the ones already running.
+        const body = await readJsonBody(req)
+        const path = requireString(body, 'path').trim()
+        if (path.length === 0 || !isAbsolute(path)) {
+          throw new RouteError(400, 'INVALID_DIR', 'path 必须是绝对路径')
+        }
+        const serverName = requireServerName(body)
+        const enabled = body['enabled']
+        if (typeof enabled !== 'boolean') {
+          throw new RouteError(400, 'INVALID_FIELD', 'enabled 必须是布尔值')
+        }
+        const dir = await realDirectory(path)
+        await enqueue(async () => {
+          const rules = await readRulesForWrite()
+          const disabled = new Set(workspaceMcpOf(rules, dir)?.disabled ?? [])
+          if (enabled) disabled.delete(serverName)
+          else disabled.add(serverName)
+          await writeRules(withWorkspaceMcp(rules, dir, normalizeServerNames([...disabled])))
+        })
+        await toggles.refresh()
+        sendJson(res, 200, await workspaceInventory(dir))
         return
       }
 
