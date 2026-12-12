@@ -1494,7 +1494,7 @@ export function apply(ctx: Context, config: Config): void {
   }
 
   ctx.effect(
-    () => ctx.webServer.register({ kind: 'prefix', path: API_PREFIX, handler }),
+    () => ctx.webServer.register({ kind: 'prefix', path: API_PREFIX, auth: 'required', handler }),
     `dsh-mcp-setting: ${API_PREFIX}`,
   )
 }

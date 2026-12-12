@@ -21,6 +21,7 @@ const require = createRequire(import.meta.url)
 interface Manifest {
   name: string
   version: string
+  engines?: Record<string, string>
   dsh?: { client?: { inject?: string[] } }
   peerDependencies?: Record<string, string>
   devDependencies?: Record<string, string>
@@ -32,8 +33,8 @@ const manifest = JSON.parse(
 
 /** Package name of the DSH release the client half compiles against. */
 const RUNTIME_PROBE = '@deepseek-ai/dsh-client-store'
-/** The DSH release line this build targets. */
-const RUNTIME_LINE = /^0\.2\.0-rc\./
+/** The DSH release line this build targets (`engines.dsh` accepts the whole 0.3 line). */
+const RUNTIME_LINE = /^0\.3\.0-/
 
 /**
  * Read one installed package's version out of `node_modules`.
@@ -68,6 +69,12 @@ describe('DSH compatibility contract', () => {
 
   it('declares at least one DSH peer so the harness has a contract to check', () => {
     expect(dshPeers().length).toBeGreaterThan(0)
+  })
+
+  it('declares the DSH version range the client half is built for', () => {
+    const engine = (manifest.engines ?? {}).dsh
+    expect(engine, 'engines.dsh decides plugin compatibility and must be declared').toBeDefined()
+    expect(satisfies(runtimeVersion, engine as string, { includePrerelease: true })).toBe(true)
   })
 
   it('accepts the targeted DSH runtime through every DSH peer range', () => {
